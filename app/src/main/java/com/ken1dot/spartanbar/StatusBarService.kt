@@ -580,9 +580,13 @@ class MetroAccessibilityService : AccessibilityService() {
                     closeAppSwitcher()
                 } else ShizukuBridge.run(this, "move_task", "${task.taskId},${task.rootTaskId}") { result ->
                     handler.post {
+                        val switcher = appSwitcherView
                         if (result == "OK") closeAppSwitcher()
-                        else android.widget.Toast.makeText(this, result,
-                            android.widget.Toast.LENGTH_SHORT).show()
+                        else {
+                            switcher?.selectionFailed()
+                            android.widget.Toast.makeText(this, result,
+                                android.widget.Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
             },

@@ -9,9 +9,9 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
-import android.view.animation.AccelerateInterpolator
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -50,6 +50,13 @@ internal class AppSwitcherView(
     private var rowCount = 2
     private var renderedHeight = 0
     private var closingAll = false
+    /** A fresh task list that arrived while a card was being dragged or closed; applied once that finishes. */
+    private var pendingTasks: List<RecentAppTask>? = null
+    private var activeDrags = 0
+    /** Tasks already closed here; a list fetched before the close finished must not bring them back. */
+    private val removedTaskIds = mutableSetOf<Int>()
+    /** Set once a card is tapped so a second tap (or a late close) can't start another switch. */
+    private var selecting = false
     private val closeAll = TextView(context).apply {
         text = "close all"
         setTextColor(Color.WHITE)
@@ -118,6 +125,10 @@ internal class AppSwitcherView(
         /** Up to this many recent apps are shown in a single row; more switch to two rows. */
         private const val ONE_ROW_MAX = 4
         private const val CLOSE_ALL_AREA_DP = 56
+        private const val ENTER_SCALE = 1.06f
+        /** Distance (dp) or flick speed (dp/s) that closes a card when it's released. */
+        private const val DISMISS_DISTANCE_DP = 72
+        private const val DISMISS_VELOCITY_DP = 900
         @Volatile private var cachedLauncherWallpaper: Bitmap? = null
 
         fun preloadLauncherWallpaper(context: Context) {
@@ -152,16 +163,38 @@ internal class AppSwitcherView(
         }.getOrNull()
     }
 
+    /** W10M-style entrance: the switcher settles from a slight zoom while fading in. */
     fun animateIn() {
         alpha = 0f
-        translationY = dp(18).toFloat()
-        animate().alpha(1f).translationY(0f).setDuration(210)
-            .setInterpolator(DecelerateInterpolator()).start()
+        scaleX = ENTER_SCALE
+        scaleY = ENTER_SCALE
+        animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(MetroMotion.DropdownEnterDuration)
+            .setInterpolator(MetroMotion.Decel).start()
     }
 
     fun animateOut(onEnd: () -> Unit) {
-        animate().alpha(0f).translationY(dp(12).toFloat()).setDuration(130)
-            .setInterpolator(AccelerateInterpolator()).withEndAction(onEnd).start()
+        animate().cancel()
+        animate().alpha(0f).scaleX(ENTER_SCALE).scaleY(ENTER_SCALE)
+            .setDuration(MetroMotion.DropdownExitDuration)
+            .setInterpolator(MetroMotion.Accel).withEndAction(onEnd).start()
+    }
+
+    /** Zooms the chosen card toward full screen while the others fade, like opening an app from the switcher. */
+    private fun animateSelection(card: View) {
+        cardViews.values.filter { it !== card }.forEach {
+            it.cardAnim().alpha(0f).setDuration(120).setInterpolator(MetroMotion.Accel).start()
+        }
+        card.cardAnim().scaleX(1.12f).scaleY(1.12f).setDuration(MetroMotion.DropdownExitDuration)
+            .setInterpolator(MetroMotion.Accel).start()
+    }
+
+    /** Lets the service restore the switcher if the app couldn't be brought to the front. */
+    fun selectionFailed() {
+        selecting = false
+        cardViews.values.forEach {
+            it.cardAnim().alpha(1f).scaleX(1f).scaleY(1f).setDuration(170)
+                .setInterpolator(MetroMotion.Decel).start()
+        }
     }
 
     fun showUnavailable() {
@@ -185,31 +218,61 @@ internal class AppSwitcherView(
     }
 
     fun setTasks(tasks: List<RecentAppTask>) {
-        if (closingAll) return
-        if (tasks.isNotEmpty() && closingTasks.isEmpty() && cardViews.size == tasks.size &&
-            tasks.map { it.taskId } == this.tasks.map { it.taskId }) {
+        if (selecting) return
+        val incoming = tasks.filterNot { it.taskId in removedTaskIds }
+        if (closingAll || closingTasks.isNotEmpty() || activeDrags > 0) {
+            // Rebuilding now would snap a card that is mid-swipe/mid-close back into place.
+            pendingTasks = incoming
+            return
+        }
+        pendingTasks = null
+        if (incoming.isNotEmpty() && cardViews.size == incoming.size &&
+            incoming.map { it.taskId } == this.tasks.map { it.taskId }) {
             // Same task list as already shown (e.g. cached cards, then the fresh query): update in place
             // instead of rebuilding and re-animating every card.
-            this.tasks = tasks
-            tasks.forEach { task -> task.preview?.let { setTaskPreview(task.taskId, it) } }
+            this.tasks = incoming
+            incoming.forEach { task -> task.preview?.let { setTaskPreview(task.taskId, it) } }
             updateCloseAll()
             return
         }
-        this.tasks = tasks
-        cardViews.clear()
-        iconTiles.clear()
-        previewViews.clear()
-        if (tasks.isEmpty()) {
+        if (incoming.isEmpty()) {
+            this.tasks = incoming
             showMessage("No recent apps", false)
             return
         }
-        columns.alpha = 0f
-        columns.translationX = dp(10).toFloat()
-        tasks.forEach { cardViews[it.taskId] = card(it) }
-        renderTaskColumns(animateCards = true)
+        val firstShow = cardViews.isEmpty()
+        val previous = cardViews.toMap()
+        this.tasks = incoming
+        cardViews.clear()
+        val liveIds = incoming.map { it.taskId }.toSet()
+        iconTiles.keys.retainAll(liveIds)
+        previewViews.keys.retainAll(liveIds)
+        val added = mutableListOf<View>()
+        incoming.forEach { task ->
+            // Keep the card that is already on screen so a list refresh doesn't flash every card.
+            cardViews[task.taskId] = previous[task.taskId] ?: card(task).also(added::add)
+            task.preview?.let { setTaskPreview(task.taskId, it) }
+        }
+        if (firstShow) {
+            columns.alpha = 0f
+            columns.translationX = dp(10).toFloat()
+            renderTaskColumns(animateCards = true)
+            columns.animate().alpha(1f).translationX(0f).setDuration(180)
+                .setInterpolator(MetroMotion.Decel).start()
+        } else {
+            renderTaskColumns(animateCards = false, animateReflow = true)
+            added.forEach { card ->
+                card.alpha = 0f
+                card.cardAnim().alpha(1f).setDuration(170).setInterpolator(MetroMotion.Decel).start()
+            }
+        }
         updateCloseAll()
-        columns.animate().alpha(1f).translationX(0f).setDuration(180)
-            .setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    /** Applies a task list that arrived while cards were busy, once nothing is moving. */
+    private fun applyPendingTasks() {
+        if (closingAll || closingTasks.isNotEmpty() || activeDrags > 0) return
+        pendingTasks?.let { setTasks(it) }
     }
 
     private fun renderTaskColumns(animateCards: Boolean, animateReflow: Boolean = false) {
@@ -217,9 +280,15 @@ internal class AppSwitcherView(
             showMessage("No recent apps", false)
             return
         }
-        val oldPositions = if (animateReflow) cardViews.mapValues { (_, card) ->
-            IntArray(2).also(card::getLocationOnScreen)
-        } else emptyMap()
+        val oldPositions = if (animateReflow) cardViews.filterValues { it.isAttachedToWindow }
+            .mapValues { (_, card) -> IntArray(2).also(card::getLocationOnScreen) }
+        else emptyMap()
+        if (animateReflow) cardViews.values.forEach { card ->
+            // Measure from the card's resting place; a reflow still in flight would skew the offsets.
+            card.cardAnim().cancel()
+            card.translationX = 0f
+            card.translationY = 0f
+        }
         (0 until columns.childCount).forEach { index ->
             (columns.getChildAt(index) as? LinearLayout)?.removeAllViews()
         }
@@ -250,8 +319,9 @@ internal class AppSwitcherView(
                     scaleY = 0.97f
                     animate().alpha(1f).scaleX(1f).scaleY(1f)
                         .setStartDelay(index * 20L)
-                        .setDuration(170).setInterpolator(DecelerateInterpolator()).start()
+                        .setDuration(170).setInterpolator(MetroMotion.Decel).start()
                 }
+                (taskCard.parent as? android.view.ViewGroup)?.removeView(taskCard)
                 column.addView(taskCard, LinearLayout.LayoutParams(dp(cardWidth), dp(cardHeight)))
                 if (index == 0 && pair.size > 1)
                     column.addView(View(context), LinearLayout.LayoutParams(1, rowGap))
@@ -274,8 +344,8 @@ internal class AppSwitcherView(
                         if (dx != 0f || dy != 0f) {
                             card.translationX = dx
                             card.translationY = dy
-                            card.animate().translationX(0f).translationY(0f).setDuration(220)
-                                .setInterpolator(DecelerateInterpolator()).start()
+                            card.cardAnim().translationX(0f).translationY(0f).setDuration(220)
+                                .setInterpolator(MetroMotion.Decel).start()
                         }
                     }
                     return true
@@ -293,7 +363,12 @@ internal class AppSwitcherView(
         isClickable = true
         isFocusable = true
         contentDescription = task.label
-        setOnClickListener { onSelect(task) }
+        setOnClickListener {
+            if (selecting || closingAll || task.taskId in closingTasks) return@setOnClickListener
+            selecting = true
+            animateSelection(this)
+            onSelect(task)
+        }
 
         val header = FrameLayout(context).apply {
             val iconTile = ImageView(context).apply {
@@ -316,7 +391,7 @@ internal class AppSwitcherView(
                 gravity = Gravity.CENTER_VERTICAL
             }, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.START).apply {
                 leftMargin = dp(36)
-                rightMargin = dp(30)
+                rightMargin = dp(40)
             })
             if (!task.home) addView(ImageView(context).apply {
                 setImageResource(R.drawable.mdl2_cancel)
@@ -325,10 +400,12 @@ internal class AppSwitcherView(
                 isClickable = true
                 isFocusable = true
                 contentDescription = "Close ${task.label}"
-                setOnClickListener { dismissTask(task, taskCard) }
-            }, FrameLayout.LayoutParams(dp(30), LayoutParams.MATCH_PARENT, Gravity.END).apply {
-                setMargins(0, dp(6), 0, dp(6))
-            })
+                // Bigger touch target than the glyph so the X is easy to hit; padding keeps the glyph small.
+                setPadding(dp(10), dp(12), dp(4), dp(12))
+                setOnClickListener {
+                    if (!selecting && !closingAll) dismissTask(task, taskCard)
+                }
+            }, FrameLayout.LayoutParams(dp(40), LayoutParams.MATCH_PARENT, Gravity.END))
         }
         addView(header, LayoutParams(LayoutParams.MATCH_PARENT, dp(38)))
 
@@ -352,42 +429,73 @@ internal class AppSwitcherView(
         var downX = 0f
         var downY = 0f
         var dragging = false
+        var velocity: VelocityTracker? = null
+        fun endDrag() {
+            velocity?.recycle()
+            velocity = null
+            if (dragging) {
+                dragging = false
+                activeDrags = (activeDrags - 1).coerceAtLeast(0)
+            }
+        }
+        fun springBack(view: View) {
+            view.cardAnim().translationY(0f).alpha(1f).setDuration(170)
+                .setInterpolator(MetroMotion.Decel).withEndAction { applyPendingTasks() }.start()
+        }
         taskCard.setOnTouchListener { view, event ->
+            // Only gate new gestures; a drag already under way must still see its UP/CANCEL to clean up.
+            if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+                (task.home || selecting || closingAll || task.taskId in closingTasks)) {
+                endDrag()
+                return@setOnTouchListener false
+            }
+            if (velocity == null && !dragging) return@setOnTouchListener false
             when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
+                MotionEvent.ACTION_DOWN -> {
                     downX = event.rawX
                     downY = event.rawY
-                    dragging = false
+                    endDrag()
+                    velocity = VelocityTracker.obtain().also { it.addMovement(event) }
                     false
                 }
-                android.view.MotionEvent.ACTION_MOVE -> {
+                MotionEvent.ACTION_MOVE -> {
+                    velocity?.addMovement(event)
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
-                    val topRow = tasks.indexOfFirst { it.taskId == task.taskId } % rowCount == 0
+                    val topRow = topRow(task)
                     val vertical = dy > dp(10) || topRow && dy < -dp(10)
-                    if (!task.home && vertical && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.2f)
+                    if (!dragging && vertical && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.2f) {
                         dragging = true
+                        activeDrags++
+                        view.isPressed = false
+                        view.cardAnim().cancel()
+                    }
                     if (!dragging) return@setOnTouchListener false
                     view.parent?.requestDisallowInterceptTouchEvent(true)
-                    view.translationY = dy
-                    view.alpha = (1f - kotlin.math.abs(dy) / (view.height * 1.5f)).coerceAtLeast(0.25f)
+                    // Bottom-row cards can only move down, top-row cards in either direction.
+                    view.translationY = if (topRow) dy else dy.coerceAtLeast(0f)
+                    view.alpha = (1f - kotlin.math.abs(view.translationY) / (view.height * 1.5f)).coerceAtLeast(0.25f)
                     true
                 }
-                android.view.MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP -> {
                     val handled = dragging
-                    val deltaY = event.rawY - downY
-                    val topRow = tasks.indexOfFirst { it.taskId == task.taskId } % rowCount == 0
-                    if (!task.home && dragging && (deltaY > dp(72) || topRow && deltaY < -dp(72)))
-                        dismissTask(task, taskCard)
-                    else if (view.translationY != 0f)
-                        view.animate().translationY(0f).alpha(1f).setDuration(150).start()
-                    dragging = false
+                    if (dragging) {
+                        velocity?.addMovement(event)
+                        velocity?.computeCurrentVelocity(1000)
+                        val vy = velocity?.yVelocity ?: 0f
+                        val travel = view.translationY
+                        val flick = kotlin.math.abs(vy) > DISMISS_VELOCITY_DP * density &&
+                            kotlin.math.sign(vy) == kotlin.math.sign(travel)
+                        endDrag()
+                        if (kotlin.math.abs(travel) > dp(DISMISS_DISTANCE_DP) || flick) dismissTask(task, taskCard)
+                        else springBack(view)
+                    } else endDrag()
                     handled
                 }
-                android.view.MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_CANCEL -> {
                     val handled = dragging
-                    dragging = false
-                    if (view.translationY != 0f) view.animate().translationY(0f).alpha(1f).setDuration(150).start()
+                    endDrag()
+                    if (view.translationY != 0f) springBack(view) else applyPendingTasks()
                     handled
                 }
                 else -> false
@@ -396,36 +504,55 @@ internal class AppSwitcherView(
         return taskCard
     }
 
+    private fun topRow(task: RecentAppTask) =
+        rowCount == 1 || tasks.indexOfFirst { it.taskId == task.taskId } % rowCount == 0
+
+    private fun forgetTask(taskId: Int) {
+        removedTaskIds.add(taskId)
+        tasks = tasks.filterNot { it.taskId == taskId }
+        cardViews.remove(taskId)
+        iconTiles.remove(taskId)
+        previewViews.remove(taskId)
+    }
+
     private fun dismissTask(task: RecentAppTask, card: View) {
         if (!closingTasks.add(task.taskId)) return
-        card.animate().cancel()
+        card.cardAnim().cancel()
         val targetY = if (card.translationY < 0f)
-            minOf(card.translationY - dp(60), -dp(72).toFloat())
-        else maxOf(card.translationY + dp(60), dp(72).toFloat())
-        card.animate().translationY(targetY)
+            minOf(card.translationY - dp(60), -dp(DISMISS_DISTANCE_DP).toFloat())
+        else maxOf(card.translationY + dp(60), dp(DISMISS_DISTANCE_DP).toFloat())
+        // Ask for the close right away and animate at the same time; reflow once both are done.
+        var animationDone = false
+        var result: Boolean? = null
+        fun finish() {
+            val removed = result ?: return
+            if (!animationDone) return
+            closingTasks.remove(task.taskId)
+            if (removed) {
+                forgetTask(task.taskId)
+                renderTaskColumns(animateCards = false, animateReflow = true)
+                updateCloseAll()
+            } else card.cardAnim().translationY(0f).alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(170).setInterpolator(MetroMotion.Decel).start()
+            applyPendingTasks()
+        }
+        card.cardAnim().translationY(targetY)
             .alpha(0f).scaleX(0.94f).scaleY(0.94f)
-            .setDuration(190).setInterpolator(AccelerateInterpolator()).withEndAction {
-                onCloseTask(task) { removed ->
-                    post {
-                        closingTasks.remove(task.taskId)
-                        if (removed) {
-                            tasks = tasks.filterNot { it.taskId == task.taskId }
-                            cardViews.remove(task.taskId)
-                            iconTiles.remove(task.taskId)
-                            previewViews.remove(task.taskId)
-                            renderTaskColumns(animateCards = false, animateReflow = true)
-                            updateCloseAll()
-                        } else card.animate().translationY(0f).alpha(1f).scaleX(1f).scaleY(1f)
-                            .setDuration(170).setInterpolator(DecelerateInterpolator()).start()
-                    }
-                }
+            .setDuration(190).setInterpolator(MetroMotion.Accel).withEndAction {
+                animationDone = true
+                finish()
             }.start()
+        onCloseTask(task) { removed -> post { result = removed; finish() } }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (h > 0 && h != renderedHeight && tasks.isNotEmpty() && closingTasks.isEmpty() && !closingAll)
-            post { if (tasks.isNotEmpty() && closingTasks.isEmpty()) renderTaskColumns(animateCards = false) }
+        if (h > 0 && h != renderedHeight && tasks.isNotEmpty() && closingTasks.isEmpty() && !closingAll &&
+            activeDrags == 0)
+            post {
+                if (tasks.isNotEmpty() && closingTasks.isEmpty() && !closingAll && activeDrags == 0)
+                    renderTaskColumns(animateCards = false)
+            }
     }
 
     private fun updateCloseAll(message: String? = null) {
@@ -436,13 +563,18 @@ internal class AppSwitcherView(
         closeAll.alpha = if (closeAll.isEnabled || message != null) 1f else 0.5f
     }
 
-    /** Removes each eligible recent task one at a time through the same path as the per-card close. */
+    /** Slides every closable card away together, then removes the tasks one at a time. */
     private fun closeAllTasks() {
-        if (closingAll) return
+        if (closingAll || selecting) return
         val targets = tasks.filter { !it.home && it.taskId !in closingTasks }
         if (targets.isEmpty()) return
         closingAll = true
         updateCloseAll("closing\u2026")
+        targets.forEachIndexed { index, task ->
+            cardViews[task.taskId]?.cardAnim()?.translationY(dp(DISMISS_DISTANCE_DP).toFloat())
+                ?.alpha(0f)?.setStartDelay(index * 30L)?.setDuration(190)
+                ?.setInterpolator(MetroMotion.Accel)?.start()
+        }
         var failed = 0
         fun next(index: Int) {
             if (index >= targets.size || !isAttachedToWindow) {
@@ -450,23 +582,19 @@ internal class AppSwitcherView(
                 renderTaskColumns(animateCards = false, animateReflow = true)
                 updateCloseAll(if (failed > 0) "couldn't close $failed" else null)
                 if (failed > 0) postDelayed({ if (!closingAll) updateCloseAll() }, 2500)
+                applyPendingTasks()
                 return
             }
             val task = targets[index]
-            val card = cardViews[task.taskId]
             closingTasks.add(task.taskId)
-            card?.animate()?.alpha(0.35f)?.setDuration(120)?.start()
             onCloseTask(task) { removed ->
                 post {
                     closingTasks.remove(task.taskId)
-                    if (removed) {
-                        tasks = tasks.filterNot { it.taskId == task.taskId }
-                        cardViews.remove(task.taskId)
-                        iconTiles.remove(task.taskId)
-                        previewViews.remove(task.taskId)
-                    } else {
+                    if (removed) forgetTask(task.taskId)
+                    else {
                         failed++
-                        card?.animate()?.alpha(1f)?.setDuration(150)?.start()
+                        cardViews[task.taskId]?.cardAnim()?.translationY(0f)?.alpha(1f)
+                            ?.setDuration(170)?.setInterpolator(MetroMotion.Decel)?.start()
                     }
                     next(index + 1)
                 }
@@ -505,6 +633,9 @@ internal class AppSwitcherView(
         columns.addView(panel, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         list.setPadding(0, 0, 0, 0)
     }
+
+    /** Card animator with any stagger delay from an earlier entrance/close-all cleared (delays persist). */
+    private fun View.cardAnim() = animate().setStartDelay(0)
 
     private fun dp(value: Int) = (value * density).toInt()
 }
