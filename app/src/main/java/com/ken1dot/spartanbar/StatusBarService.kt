@@ -13,11 +13,14 @@ import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PorterDuff
+import android.graphics.RectF
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.BitmapDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -27,6 +30,7 @@ import android.telephony.TelephonyManager
 import android.telephony.SignalStrength
 import android.telephony.PhoneStateListener
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnPreDraw
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -43,8 +47,12 @@ import android.view.animation.DecelerateInterpolator
 import android.view.accessibility.AccessibilityEvent
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.Executors
+
+/** Experiment: false = native TaskSnapshot previews only (no full-display screenshot previews). */
+private const val SCREENSHOT_TASK_PREVIEWS = false
 
 class MetroAccessibilityService : AccessibilityService() {
     companion object {
@@ -63,19 +71,29 @@ class MetroAccessibilityService : AccessibilityService() {
     private val accentExecutor = Executors.newSingleThreadExecutor()
     private lateinit var windowManager: WindowManager
     private var bar: MetroBarView? = null
-    private var pullDownHandle: View? = null
+    private var navigationBar: MetroNavigationBarView? = null
+    private var appSwitcherView: AppSwitcherView? = null
+    private var recentTasksJson: String? = null
+    private var cachedRecentTasks = emptyList<RecentAppTask>()
+    private val taskPreviews = LinkedHashMap<String, Bitmap>(12, 0.75f, true)
+    private val previewCaptureAt = mutableMapOf<String, Long>()
+    private var captureController: ActionCenterCaptureController? = null
     private var actionCenter: ActionCenterView? = null
     private var actionCenterVisible = false
     private var pullingActionCenter = false
     private var notificationToast: MetroNotificationToastView? = null
     private var liveActivity: MetroLiveActivity? = null
-    private var liveActivityPanel: MetroLiveActivityView? = null
+    private var volumeMusic: MetroLiveActivity? = null
     private var toastTimeout: Runnable? = null
     private var accentColor = DEFAULT_ACCENT
-    private var lastToastKey: String? = null
+    private var lastToastContent: String? = null
     private var lastToastAt = 0L
     private var lockScreenVisible = false
+    private var glanceScreenVisible = false
     private var fullscreenHidden = false
+    private var appRequestsFullscreen = false
+    private var fullscreenCheckPending = false
+    private var fullscreenConfigurationGeneration = 0
     private var callStrip: CallStripView? = null
     private var activeCall: MetroLiveActivity? = null
     private var debugCall: CallStripData? = null
@@ -148,10 +166,10 @@ class MetroAccessibilityService : AccessibilityService() {
         override fun run() {
             restoreOverlayVisibility()
             bar?.invalidate()
-            liveActivityPanel?.tick()
             if (activeCall == null && debugCall == null && liveActivity != null) updateCallStrip()
             else callStrip?.invalidate()
             checkCallStale()
+            checkForegroundFullscreen()
             actionCenter?.tickNowPlaying()
             handler.postDelayed(this, 1000)
         }
@@ -159,6 +177,9 @@ class MetroAccessibilityService : AccessibilityService() {
     private val updateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             updateBar()
+            if (navigationAccentEnabled()) requestAccentRefresh()
+            handler.removeCallbacks(refresh)
+            if (bar != null) handler.post(refresh)
             colorGeneration++
             scheduleColorSample()
         }
@@ -171,7 +192,15 @@ class MetroAccessibilityService : AccessibilityService() {
     // Re-evaluate the music/live strip when the screen locks or unlocks so it never shows on the lock screen.
     private val keyguardReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (keyguardLocked() || intent?.action == Intent.ACTION_SCREEN_OFF) closeLiveActivityPanel()
+            if (keyguardLocked() || intent?.action == Intent.ACTION_SCREEN_OFF) {
+                removeAppSwitcherImmediately()
+                captureController?.releaseFocus()
+                hideVolumePanel()
+            }
+            if (intent?.action == Intent.ACTION_USER_PRESENT) {
+                setGlanceScreenVisible(false)
+                updateNavigationBar()
+            }
             updateCallStrip()
             handler.postDelayed({ updateCallStrip() }, 600L)
         }
@@ -186,7 +215,13 @@ class MetroAccessibilityService : AccessibilityService() {
         ContextCompat.registerReceiver(
             this, updateReceiver, IntentFilter(ACTION_UPDATE), ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        AppSwitcherView.preloadLauncherWallpaper(this)
         updateBar()
+        handler.removeCallbacks(refresh)
+        if (bar != null) {
+            handler.post(refresh)
+            checkForegroundFullscreen()
+        }
         scheduleColorSample()
         // Sent by Spartan Phone the moment a call ends (only hides the strip, so no permission needed).
         ContextCompat.registerReceiver(this, callEndedReceiver,
@@ -216,15 +251,16 @@ class MetroAccessibilityService : AccessibilityService() {
             )
         } ?: activity?.let { activityStripData(it) }
         val onCallScreen = debugCall == null && ownerPackage != null && foregroundPackage == ownerPackage
-        // Spartan Music already shows its own now-playing UI; hide the music strip while it is foreground.
-        val inMusicApp = debugCall == null && call == null && activity?.kind == MetroLiveActivity.Kind.MUSIC &&
-            foregroundPackage == "com.example.spartanmusic"
-        val show = currentBar != null && data != null && !onCallScreen && !lockScreenVisible && !(activity != null && call == null && keyguardLocked()) && !actionCenterVisible && !inMusicApp
-        if (!show || data == null) {
+        val canShow = currentBar != null && !onCallScreen && !lockScreenVisible &&
+            !(activity != null && call == null && keyguardLocked()) && !actionCenterVisible &&
+            notificationToast == null && volumePanel == null &&
+            !fullscreenHidden
+        if (!canShow || data == null) {
             currentBar?.setCallAccent(null)
             callStrip?.let { strip -> try { windowManager.removeView(strip) } catch (_: Exception) { } }
             callStrip = null
-            StatusBarBridgeState.setInset(this, if (currentBar != null) statusBarHeightPx else 0)
+            StatusBarBridgeState.setInset(this,
+                if (currentBar != null && !fullscreenHidden) statusBarHeightPx else 0)
             return
         }
         StatusBarBridgeState.setInset(this, statusBarHeightPx + callRowHeight())
@@ -285,9 +321,17 @@ class MetroAccessibilityService : AccessibilityService() {
             removeBar()
             return
         }
+        if (glanceScreenVisible) {
+            restoreOverlayVisibility()
+            updateNavigationBar()
+            return
+        }
         if (bar != null) {
             restoreOverlayVisibility()
             bar?.refreshSignalAccess()
+            bar?.setBatteryPercentageVisible(getSharedPreferences("status_bar", MODE_PRIVATE)
+                .getBoolean("show_battery_percentage", true))
+            updateNavigationBar()
             return
         }
 
@@ -318,28 +362,18 @@ class MetroAccessibilityService : AccessibilityService() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
-        bar = MetroBarView(this, ::handlePull, ::toggleLiveActivity, ::showLowBattery).apply {
+        bar = MetroBarView(this, { distance, released -> handlePull(distance, released) },
+            ::showLowBattery).apply {
             setLockScreenMode(lockScreenVisible)
+            setBatteryPercentageVisible(getSharedPreferences("status_bar", MODE_PRIVATE)
+                .getBoolean("show_battery_percentage", true))
         }
 
         windowManager.addView(bar, params)
         StatusBarBridgeState.setActive(this, true)
-        val density = resources.displayMetrics.density
-        val handleParams = WindowManager.LayoutParams(
-            (resources.displayMetrics.widthPixels * 0.6f).toInt(),
-            (24f * density).toInt(),
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            android.graphics.PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = statusBarHeight
-        }
-        pullDownHandle = PullDownGestureView(this, ::handlePull)
-        windowManager.addView(pullDownHandle, handleParams)
+        attachActionCenterCapture()
         showActionCenter()
+        updateNavigationBar()
         handler.post(refresh)
         scheduleColorSample()
     }
@@ -349,25 +383,36 @@ class MetroAccessibilityService : AccessibilityService() {
         NotificationAccessService.onChanged = null
         NotificationAccessService.onPosted = null
         dismissNotificationToast(false)
-        closeLiveActivityPanel()
         liveActivity = null
+        volumeMusic = null
+        hideVolumePanel()
+        captureController?.close()
+        captureController = null
         actionCenter?.let { windowManager.removeView(it) }
         actionCenter = null
+        navigationBar?.let { windowManager.removeView(it) }
+        navigationBar = null
+        removeAppSwitcherImmediately()
+        clearTaskPreviews()
+        val barPrefs = getSharedPreferences("shizuku", MODE_PRIVATE)
+        val statusIconsHidden = barPrefs.getBoolean("system_bar_hidden", false) &&
+            barPrefs.getString("system_bar_mode", "immersive") == "icons"
+        if (ShizukuBridge.available()) ShizukuBridge.run(this, "statusbar_flags",
+            if (statusIconsHidden) "system-icons" else "") { }
         actionCenterVisible = false
         handler.removeCallbacks(refresh)
         handler.removeCallbacks(sampleColor)
-        pullDownHandle?.let { windowManager.removeView(it) }
-        pullDownHandle = null
         fullscreenHidden = false
+        appRequestsFullscreen = false
+        fullscreenCheckPending = false
         bar?.let { windowManager.removeView(it) }
         bar = null
     }
 
-    private fun handlePull(distancePx: Float, released: Boolean) {
+    private fun handlePull(distancePx: Float, released: Boolean, velocityPxPerSecond: Float = 0f) {
         if (bar == null || fullscreenHidden) return
         if (distancePx > 0f && !actionCenterVisible) {
             pullingActionCenter = true
-            closeLiveActivityPanel()
             dismissNotificationToast(false)
             requestAccentRefresh()
             actionCenterVisible = true
@@ -388,9 +433,29 @@ class MetroAccessibilityService : AccessibilityService() {
                 params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
                 windowManager.updateViewLayout(panel, params)
             }
-            val v = (pullDownHandle as? PullDownGestureView)?.releaseVelocity ?: 0f
-            panel.settle(open, v) { if (!open) closeActionCenter() }
+            panel.settle(open, velocityPxPerSecond) { if (!open) closeActionCenter() }
         }
+    }
+
+    private fun handleCapturedPull(distancePx: Float, released: Boolean, velocityPxPerSecond: Float) =
+        handlePull(distancePx, released, velocityPxPerSecond)
+
+    private fun attachActionCenterCapture() {
+        if (bar == null || captureController != null) return
+        val density = resources.displayMetrics.density
+        val resourceId = resources.getIdentifier("status_bar_height", "dimen", "android")
+        val resourceHeight = if (resourceId != 0) resources.getDimensionPixelSize(resourceId) else 0
+        val inset = if (Build.VERSION.SDK_INT >= 30) windowManager.currentWindowMetrics.windowInsets
+            .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top else 0
+        val cutoutTop = if (Build.VERSION.SDK_INT >= 28)
+            bar?.rootWindowInsets?.displayCutout?.safeInsetTop ?: 0 else 0
+        val nativeHeight = NativeBarGeometry.height(
+            inset, resourceHeight, cutoutTop, (24 * density).toInt())
+        captureController = ActionCenterCaptureController(
+            service = this,
+            canCapture = { bar != null && notificationToast == null && !fullscreenHidden && !keyguardLocked() },
+            onDrag = ::handleCapturedPull
+        ).also { it.attach(nativeHeight) }
     }
 
     private fun actionCenterHeight(): Int = if (Build.VERSION.SDK_INT >= 30) {
@@ -400,9 +465,392 @@ class MetroAccessibilityService : AccessibilityService() {
         (metrics.bounds.height() - statusBarHeightPx - navigation.bottom).coerceAtLeast(1)
     } else (resources.displayMetrics.heightPixels - statusBarHeightPx).coerceAtLeast(1)
 
+    private fun updateNavigationBar() {
+        val enabled = getSharedPreferences("status_bar", MODE_PRIVATE)
+            .getBoolean("windows_navigation_bar", true)
+        val buttonNavigation = android.provider.Settings.Secure.getInt(
+            contentResolver, "navigation_mode", -1) == 0
+        val height = if (Build.VERSION.SDK_INT >= 30)
+            windowManager.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.navigationBars()).bottom
+        else resources.getIdentifier("navigation_bar_height", "dimen", "android")
+            .takeIf { it != 0 }?.let { resources.getDimensionPixelSize(it) } ?: 0
+        val hideNativeButtons = enabled && buttonNavigation && height > 0
+        val shizukuPrefs = getSharedPreferences("shizuku", MODE_PRIVATE)
+        val flags = buildList {
+            if (shizukuPrefs.getBoolean("system_bar_hidden", false) &&
+                shizukuPrefs.getString("system_bar_mode", "immersive") == "icons")
+                add("system-icons")
+            if (hideNativeButtons) addAll(listOf("home", "recents", "back", "search"))
+        }.joinToString(",")
+        if (ShizukuBridge.available())
+            ShizukuBridge.run(this, "statusbar_flags", flags) { }
+        if (!hideNativeButtons || bar == null || glanceScreenVisible) {
+            navigationBar?.let { windowManager.removeView(it) }
+            navigationBar = null
+            return
+        }
+        navigationBar?.let { view ->
+            view.setLockScreenMode(lockScreenVisible)
+            view.setAccentBackground(accentColor.takeIf { navigationAccentEnabled() })
+            val params = view.layoutParams as WindowManager.LayoutParams
+            if (params.height != height) {
+                params.height = height
+                windowManager.updateViewLayout(view, params)
+            }
+            return
+        }
+        val view = MetroNavigationBarView(this,
+            onBack = { if (appSwitcherView != null) closeAppSwitcher() else performGlobalAction(GLOBAL_ACTION_BACK) },
+            onHome = {
+                if (lockScreenVisible) {
+                    try {
+                        startActivity(Intent().setClassName("com.ken1dot.spartanlock",
+                            "com.ken1dot.spartanlock.MainActivity")
+                            .setAction("com.ken1dot.spartanlock.ACTION_NAVBAR_HOME")
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                    } catch (_: ActivityNotFoundException) {
+                        android.widget.Toast.makeText(this, "SpartanLock is unavailable",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                } else if (appSwitcherView != null) {
+                    closeAppSwitcher()
+                } else {
+                    closeAppSwitcher { performGlobalAction(GLOBAL_ACTION_HOME) }
+                }
+            },
+            onSearch = {
+                closeAppSwitcher {
+                    try {
+                        startActivity(Intent(android.app.SearchManager.INTENT_ACTION_GLOBAL_SEARCH)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: ActivityNotFoundException) {
+                        android.widget.Toast.makeText(this, "System search is unavailable",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onCamera = {
+                try {
+                    startActivity(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (_: ActivityNotFoundException) {
+                    android.widget.Toast.makeText(this, "Camera is unavailable",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                }
+            },
+            onBackLongPress = ::openAppSwitcher
+            ).also {
+                it.setLockScreenMode(lockScreenVisible)
+                it.setAccentBackground(accentColor.takeIf { navigationAccentEnabled() })
+            }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            height,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            android.graphics.PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        try {
+            windowManager.addView(view, params)
+            navigationBar = view
+        } catch (_: WindowManager.BadTokenException) { }
+    }
+
+    private fun openAppSwitcher() {
+        if (lockScreenVisible || keyguardLocked() || appSwitcherView != null || bar == null) return
+        closeActionCenter()
+        hideVolumePanel()
+        dismissNotificationToast(false)
+        colorGeneration++
+        handler.removeCallbacks(sampleColor)
+        bar?.setAppIconBrightness(false)
+        bar?.setBarColor(Color.TRANSPARENT)
+        bar?.setSwitcherWallpaper(null, actionCenterHeight() + statusBarHeightPx)
+        val view = AppSwitcherView(this,
+            onSelect = { task ->
+                if (task.home) {
+                    closeAppSwitcher()
+                } else ShizukuBridge.run(this, "move_task", "${task.taskId},${task.rootTaskId}") { result ->
+                    handler.post {
+                        if (result == "OK") closeAppSwitcher()
+                        else android.widget.Toast.makeText(this, result,
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onCloseTask = { task, onComplete ->
+                ShizukuBridge.run(this, "remove_task", "${task.taskId},${task.rootTaskId}") { result ->
+                    handler.post {
+                        if (result == "OK") {
+                            cachedRecentTasks = cachedRecentTasks.filterNot { it.taskId == task.taskId }
+                            onComplete(true)
+                        }
+                        else {
+                            android.widget.Toast.makeText(this, result,
+                                android.widget.Toast.LENGTH_SHORT).show()
+                            onComplete(false)
+                        }
+                    }
+                }
+            },
+            onCloseSwitcher = ::closeAppSwitcher,
+            onOpenSystemRecents = {
+                closeAppSwitcher { performGlobalAction(GLOBAL_ACTION_RECENTS) }
+            },
+            onWallpaperLoaded = { bitmap ->
+                bar?.setSwitcherWallpaper(bitmap, actionCenterHeight() + statusBarHeightPx)
+            },
+            accentColor = accentColor
+        )
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            actionCenterHeight(),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            android.graphics.PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            y = statusBarHeightPx
+            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        try {
+            windowManager.addView(view, params)
+            appSwitcherView = view
+            updateCallStrip()
+            requestAccentRefresh()
+            if (cachedRecentTasks.isNotEmpty()) view.setTasks(cachedRecentTasks)
+            view.animateIn()
+            refreshRecentTasks(view)
+        } catch (_: WindowManager.BadTokenException) { }
+    }
+
+    private fun closeAppSwitcher() = closeAppSwitcher(null)
+
+    private fun closeAppSwitcher(afterClose: (() -> Unit)?) {
+        val view = appSwitcherView ?: run { afterClose?.invoke(); return }
+        appSwitcherView = null
+        view.animateOut {
+            try { windowManager.removeView(view) } catch (_: Exception) { }
+            bar?.clearSwitcherWallpaper()
+            updateCallStrip()
+            scheduleColorSample()
+            afterClose?.invoke()
+        }
+    }
+
+    private fun removeAppSwitcherImmediately() {
+        val view = appSwitcherView ?: return
+        appSwitcherView = null
+        view.animate().cancel()
+        try { windowManager.removeView(view) } catch (_: Exception) { }
+        bar?.clearSwitcherWallpaper()
+        scheduleColorSample()
+    }
+
+    private fun refreshRecentTasks(view: AppSwitcherView, attempt: Int = 0) {
+        if (!ShizukuBridge.available()) {
+            retryRecentTasks(view, attempt)
+            return
+        }
+        ShizukuBridge.run(this, "recent_tasks") { result ->
+            handler.post {
+                if (appSwitcherView !== view) return@post
+                if (!result.startsWith("[")) {
+                    retryRecentTasks(view, attempt)
+                    return@post
+                }
+                recentTasksJson = result
+                val previewCache = taskPreviews.toMap()
+                Thread({
+                    val tasks = buildRecentTaskCards(result, previewCache)
+                    handler.post {
+                        if (appSwitcherView !== view) return@post
+                        cachedRecentTasks = tasks
+                        view.setTasks(tasks)
+                        // Native task snapshots only, keyed by task id. Drop cache entries for tasks that are gone
+                        // (no recycle: a card may still be drawing them; GC reclaims them).
+                        val liveKeys = tasks.map { previewKey(it.taskId) }.toSet()
+                        taskPreviews.keys.retainAll(liveKeys)
+                        val previewTasks = tasks.filterNot { it.home }.take(8)
+                        ShizukuBridge.captureTaskSnapshots(this, previewTasks.map { it.taskId }) { previews ->
+                            if (appSwitcherView !== view) return@captureTaskSnapshots
+                            previewTasks.forEach { task ->
+                                val preview = previews[task.taskId] ?: return@forEach
+                                taskPreviews[previewKey(task.taskId)] = preview
+                                view.setTaskPreview(task.taskId, preview)
+                            }
+                            while (taskPreviews.size > 12) taskPreviews.remove(taskPreviews.keys.first())
+                            cachedRecentTasks = cachedRecentTasks.map { task ->
+                                task.copy(preview = taskPreviews[previewKey(task.taskId)] ?: task.preview)
+                            }
+                        }
+                    }
+                }, "spartanbar-recent-tasks").start()
+            }
+        }
+    }
+
+    private fun retryRecentTasks(view: AppSwitcherView, attempt: Int) {
+        if (attempt >= 4) {
+            view.showUnavailable()
+            return
+        }
+        handler.postDelayed({
+            if (appSwitcherView === view) refreshRecentTasks(view, attempt + 1)
+        }, 500L)
+    }
+
+    /** Icons resolved through binder/provider calls are cached so reopening the switcher stays cheap. */
+    private val recentIconCache = android.util.LruCache<String, Drawable>(48)
+
+    private fun buildRecentTaskCards(
+        json: String,
+        previews: Map<String, Bitmap> = taskPreviews
+    ): List<RecentAppTask> = try {
+        val tasks = org.json.JSONArray(json)
+        (0 until tasks.length()).mapNotNull { index ->
+            runCatching {
+                val task = tasks.getJSONObject(index)
+                val packageName = task.getString("packageName")
+                val app = packageManager.getApplicationInfo(packageName, 0)
+                val activityName = task.optString("activityName").takeIf { it.isNotBlank() }
+                RecentAppTask(
+                    taskId = task.getInt("taskId"),
+                    rootTaskId = task.getInt("rootTaskId"),
+                    packageName = packageName,
+                    activityName = activityName,
+                    label = if (packageName == "com.ken1dot.spartanlauncher") "Start"
+                        else packageManager.getApplicationLabel(app).toString(),
+                    icon = (recentIconCache.get("$packageName/$activityName")
+                        ?: (activityName?.let { launcherIcon(packageName, it) }
+                        ?: (activityName?.let { name ->
+                            runCatching { packageManager.getActivityIcon(android.content.ComponentName(packageName, name)) }
+                                .getOrNull()
+                        } ?: packageManager.getApplicationIcon(app)))
+                            .also { recentIconCache.put("$packageName/$activityName", it) })
+                        .let { it.constantState?.newDrawable(resources)?.mutate() ?: it },
+                    home = task.optBoolean("home"),
+                    preview = previews[previewKey(task.getInt("taskId"))]
+                )
+            }.getOrNull()
+        }
+    } catch (_: Exception) { emptyList() }
+
+    private fun launcherIcon(packageName: String, activityName: String): Drawable? = runCatching {
+        contentResolver.query(Uri.parse("content://com.ken1dot.spartanlauncher.accent/app-icon"),
+            arrayOf("icon"), null, arrayOf(packageName, activityName), null)?.use { cursor ->
+            if (!cursor.moveToFirst() || cursor.isNull(0)) null
+            else cursor.getBlob(0)?.let { bytes ->
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { BitmapDrawable(resources, it) }
+            }
+        }
+    }.getOrNull()
+
+    private fun previewKey(taskId: Int) = "task:$taskId"
+
+    private fun scheduleTaskPreview(packageName: String) {
+        // Switcher previews now come only from native task snapshots; full-screen screenshot polling is off.
+        if (!SCREENSHOT_TASK_PREVIEWS) return
+        if (Build.VERSION.SDK_INT < 30 || packageName == this.packageName ||
+            packageName == "com.android.systemui" || keyguardLocked()) return
+        listOf(1500L, 3000L).forEach { delay -> handler.postDelayed({
+            if (foregroundPackage == packageName && appSwitcherView == null && !keyguardLocked())
+                captureTaskPreview(packageName)
+        }, delay) }
+    }
+
+    /** Visible on-screen rect of one of our overlay windows, or null when it is hidden/detached. */
+    private fun overlayRect(view: View?): android.graphics.Rect? {
+        val v = view?.takeIf { it.isAttachedToWindow && it.isShown && it.alpha > 0.01f && it.width > 0 && it.height > 0 }
+            ?: return null
+        val pos = IntArray(2)
+        v.getLocationOnScreen(pos)
+        return android.graphics.Rect(pos[0], pos[1], pos[0] + v.width, pos[1] + v.height)
+    }
+
+    /**
+     * Full-display screenshots include SpartanBar's status bar/navbar overlays and any visible system bars.
+     * Crop exactly those edges, measured right now, mapped into screenshot pixels.
+     */
+    private fun cropScreenshotChrome(shot: Bitmap): Bitmap {
+        if (Build.VERSION.SDK_INT < 30) return shot
+        val metrics = windowManager.currentWindowMetrics
+        val bounds = metrics.bounds
+        if (bounds.width() <= 0 || bounds.height() <= 0) return shot
+        val system = metrics.windowInsets.getInsets(
+            android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+        var left = system.left; var top = system.top; var right = system.right; var bottom = system.bottom
+        overlayRect(bar)?.let { if (it.top <= bounds.top) top = maxOf(top, it.bottom - bounds.top) }
+        overlayRect(navigationBar)?.let { if (it.bottom >= bounds.bottom) bottom = maxOf(bottom, bounds.bottom - it.top) }
+        val sx = shot.width.toFloat() / bounds.width()
+        val sy = shot.height.toFloat() / bounds.height()
+        return PreviewCrop.crop(shot, (left * sx).toInt(), (top * sy).toInt(),
+            (right * sx).toInt(), (bottom * sy).toInt())
+    }
+
+    private fun captureTaskPreview(packageName: String) {
+        if (Build.VERSION.SDK_INT < 30 || keyguardLocked()) return
+        val now = SystemClock.uptimeMillis()
+        if (now - (previewCaptureAt[packageName] ?: 0L) < 1_000L) return
+        previewCaptureAt[packageName] = now
+        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor,
+            object : AccessibilityService.TakeScreenshotCallback {
+                override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                    val hardwareBuffer = screenshot.hardwareBuffer
+                    val hardwareBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshot.colorSpace)
+                    val fullBitmap = try { hardwareBitmap?.copy(Bitmap.Config.ARGB_8888, false) }
+                    finally {
+                        hardwareBitmap?.recycle()
+                        hardwareBuffer.close()
+                    } ?: return
+                    val bitmap = cropScreenshotChrome(fullBitmap)
+                    if (bitmap !== fullBitmap) fullBitmap.recycle()
+                    val scale = minOf(1f, 720f / bitmap.width)
+                    val width = (bitmap.width * scale).toInt().coerceAtLeast(1)
+                    val height = (bitmap.height * scale).toInt().coerceAtLeast(1)
+                    val preview = Bitmap.createScaledBitmap(bitmap, width, height, true)
+                    if (preview !== bitmap) bitmap.recycle()
+                    if (foregroundPackage != packageName || appSwitcherView != null || keyguardLocked()) {
+                        preview.recycle()
+                        return
+                    }
+                    taskPreviews.remove(packageName)
+                    taskPreviews[packageName] = preview
+                    while (taskPreviews.size > 8) {
+                        val oldest = taskPreviews.entries.iterator().next()
+                        taskPreviews.remove(oldest.key)
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) = Unit
+            })
+    }
+
+    private fun clearTaskPreviews() {
+        // Previews may still be shown by cards; let GC reclaim them.
+        taskPreviews.clear()
+        cachedRecentTasks = emptyList()
+        recentIconCache.evictAll()
+        previewCaptureAt.clear()
+        recentTasksJson = null
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         if (bar == null) return
+        fullscreenConfigurationGeneration++
+        appRequestsFullscreen = false
         statusBarHeightPx = if (Build.VERSION.SDK_INT >= 30) {
             windowManager.currentWindowMetrics.windowInsets
                 .getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
@@ -413,10 +861,10 @@ class MetroAccessibilityService : AccessibilityService() {
             params.height = statusBarHeightPx
             windowManager.updateViewLayout(it, params)
         }
-        pullDownHandle?.let {
-            val params = it.layoutParams as WindowManager.LayoutParams
+        notificationToast?.let { toast ->
+            val params = toast.layoutParams as WindowManager.LayoutParams
             params.y = statusBarHeightPx
-            windowManager.updateViewLayout(it, params)
+            windowManager.updateViewLayout(toast, params)
         }
         actionCenter?.let {
             val params = it.layoutParams as WindowManager.LayoutParams
@@ -424,6 +872,18 @@ class MetroAccessibilityService : AccessibilityService() {
             params.height = actionCenterHeight()
             windowManager.updateViewLayout(it, params)
         }
+        appSwitcherView?.let {
+            val params = it.layoutParams as WindowManager.LayoutParams
+            params.y = statusBarHeightPx
+            params.height = actionCenterHeight()
+            windowManager.updateViewLayout(it, params)
+        }
+        updateNavigationBar()
+        restoreOverlayVisibility()
+        checkForegroundFullscreen()
+        captureController?.close()
+        captureController = null
+        attachActionCenterCapture()
     }
 
     private fun showActionCenter() {
@@ -436,7 +896,6 @@ class MetroAccessibilityService : AccessibilityService() {
                 // The setting is unavailable on this device.
             }
         }
-        panel.onMusicTrack = { title, art -> bar?.setMusicTrack(title, art) }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             actionCenterHeight(),
@@ -509,7 +968,6 @@ class MetroAccessibilityService : AccessibilityService() {
             it.kind == MetroLiveActivity.Kind.CALL && it.notification.postTime > callEndedAt
         }
             .maxByOrNull { it.notification.postTime }
-        updateCallStrip()
         // Priority (Kenneth): call > alarm/timer > stopwatch > music, one at a time.
         val selected = candidates.filter { it.kind == MetroLiveActivity.Kind.ALARM }
             .maxByOrNull { it.notification.postTime }
@@ -519,74 +977,13 @@ class MetroAccessibilityService : AccessibilityService() {
                 .maxByOrNull { it.notification.postTime }
             ?: candidates.filter { it.kind == MetroLiveActivity.Kind.MUSIC && musicReallyPlaying(it) }
                 .maxByOrNull { it.notification.postTime }
-        liveActivity = selected
+        liveActivity = selected?.takeUnless { it.kind == MetroLiveActivity.Kind.MUSIC }
         updateCallStrip()
-        // The W10M-style strip replaces the old chip.
-        bar?.setLiveActivity(null, accentColor)
-        val music = candidates.filter { it.kind == MetroLiveActivity.Kind.MUSIC }
-            .maxByOrNull { it.notification.postTime }
-        actionCenter?.setNowPlaying(music, accentColor)
-        if (selected == null || lockScreenVisible || keyguardLocked()) closeLiveActivityPanel()
-        else liveActivityPanel?.setActivity(selected)
-    }
-
-    private fun toggleLiveActivity() {
-        val current = liveActivity ?: return
-        if (current.kind == MetroLiveActivity.Kind.CALL) {
-            // W10M: tapping the in-call status bar jumps straight back to the call.
-            closeLiveActivityPanel()
-            NotificationAccessService.openNotification(this, current.notification)
-            return
-        }
-        if (liveActivityPanel != null) {
-            closeLiveActivityPanel(true)
-            return
-        }
-        if (actionCenterVisible || lockScreenVisible || fullscreenHidden || notificationToast != null) return
-        val panel = MetroLiveActivityView(this,
-            onOpen = { activity ->
-                NotificationAccessService.openNotification(this, activity.notification)
-                closeLiveActivityPanel()
-            },
-            onAction = { intent: PendingIntent ->
-                try { intent.send() } catch (_: PendingIntent.CanceledException) { }
-                handler.postDelayed({ updateLiveActivity() }, 350L)
-            },
-            onClose = { closeLiveActivityPanel(true) }
-        ).apply {
-            setAccentColor(accentColor)
-            setActivity(current)
-        }
-        val density = resources.displayMetrics.density
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            android.graphics.PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = statusBarHeightPx
-        }
-        liveActivityPanel = panel
-        windowManager.addView(panel, params)
-        panel.alpha = 0f
-        panel.translationY = -24f * density
-        panel.animate().alpha(1f).translationY(0f)
-            .setDuration(200L).setInterpolator(MetroMotion.Decel).start()
-    }
-
-    private fun closeLiveActivityPanel(animated: Boolean = false) {
-        val panel = liveActivityPanel ?: return
-        liveActivityPanel = null
-        panel.animate().cancel()
-        if (animated && panel.parent != null) {
-            panel.animate().alpha(0f).translationY(-panel.height.toFloat())
-                .setDuration(180L).setInterpolator(MetroMotion.Accel).withEndAction {
-                    if (panel.parent != null) windowManager.removeView(panel)
-                }.start()
-        } else if (panel.parent != null) windowManager.removeView(panel)
+        volumeMusic = selected?.takeIf { it.kind == MetroLiveActivity.Kind.MUSIC }
+            ?: candidates.filter { it.kind == MetroLiveActivity.Kind.MUSIC }
+                .maxByOrNull { it.notification.postTime }
+        actionCenter?.setNowPlaying(volumeMusic, accentColor)
+        volumePanel?.setMusic(volumeMusic.takeUnless { lockScreenVisible || keyguardLocked() })
     }
 
     private fun showLowBattery(percent: Int) {
@@ -606,20 +1003,26 @@ class MetroAccessibilityService : AccessibilityService() {
 
     private fun showNotificationToast(sbn: StatusBarNotification, internalAlert: Boolean = false) {
         if (bar == null || actionCenterVisible || fullscreenHidden) return
+        if (!internalAlert && System.currentTimeMillis() - sbn.postTime > 30_000L) return
         val notification = sbn.notification
         if (MetroLiveActivity.from(sbn, this) != null) return
         if ((!internalAlert && sbn.packageName == packageName) || notification.contentIntent == null ||
             notification.flags and (Notification.FLAG_ONGOING_EVENT or
                 Notification.FLAG_FOREGROUND_SERVICE or Notification.FLAG_GROUP_SUMMARY) != 0) return
-        val title = notification.extras.getCharSequence(Notification.EXTRA_TITLE)
-        val message = notification.extras.getCharSequence(Notification.EXTRA_TEXT)
+        val extras = notification.extras
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)
+        val message = listOf(Notification.EXTRA_TEXT, Notification.EXTRA_BIG_TEXT)
+            .firstNotNullOfOrNull { key ->
+                extras.getCharSequence(key)?.takeIf { it.isNotBlank() }
+            } ?: extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+                ?.joinToString("\n")?.takeIf { it.isNotBlank() }
         if (title.isNullOrBlank() && message.isNullOrBlank()) return
         val now = SystemClock.uptimeMillis()
-        if (lastToastKey == sbn.key && now - lastToastAt < 8000L) return
-        lastToastKey = sbn.key
+        val toastContent = "${sbn.key}\u0000$title\u0000$message"
+        if (lastToastContent == toastContent && now - lastToastAt < 8000L) return
+        lastToastContent = toastContent
         lastToastAt = now
 
-        closeLiveActivityPanel()
         dismissNotificationToast(false)
         requestAccentRefresh()
         val onLockScreen = lockScreenVisible ||
@@ -632,10 +1035,21 @@ class MetroAccessibilityService : AccessibilityService() {
                 dismissNotificationToast(true)
             },
             onDismiss = { dismissNotificationToast(true) },
+            onActionCompleted = { dismissNotificationToast(animated = true, actionCompleted = true) },
             onExpandedChanged = { expanded ->
-                if (expanded) enableToastInput()
-                else restartToastTimeout()
-            }
+                if (expanded) {
+                    toastTimeout?.let { handler.removeCallbacks(it) }
+                    toastTimeout = null
+                } else {
+                    notificationToast?.let { current ->
+                        val layout = current.layoutParams as WindowManager.LayoutParams
+                        layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        windowManager.updateViewLayout(current, layout)
+                    }
+                    restartToastTimeout()
+                }
+            },
+            onReplyRequested = ::enableToastInput
         ).apply { setAccentColor(accentColor) }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -648,20 +1062,34 @@ class MetroAccessibilityService : AccessibilityService() {
         ).apply {
             gravity = Gravity.TOP
             y = statusBarHeightPx
+            setTitle("SpartanBar notification")
+            windowAnimations = 0
+            if (Build.VERSION.SDK_INT >= 30) fitInsetsTypes = 0
+            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode =
+                if (Build.VERSION.SDK_INT >= 30) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        toast.translationY = -400f * resources.displayMetrics.density
+        toast.alpha = 0f
         notificationToast = toast
         colorGeneration++
-        bar?.setToastColor(accentColor)
-        bar?.setToastMode(true)
         handler.removeCallbacks(sampleColor)
-        windowManager.addView(toast, params)
-        toast.post {
+        updateCallStrip()
+        try {
+            windowManager.addView(toast, params)
+        } catch (_: WindowManager.BadTokenException) {
+            notificationToast = null
+            bar?.setToastBackdrop(null)
+            updateCallStrip()
+            scheduleColorSample()
+            return
+        }
+        toast.doOnPreDraw {
             if (notificationToast === toast) {
-                val travel = toast.height.takeIf { it > 0 } ?: toast.measuredHeight
-                if (travel > 0) toast.translationY = -travel.toFloat()
-                toast.animate().translationY(0f).setDuration(240L)
-                    .setInterpolator(MetroMotion.Decel).start()
+                toast.translationY = -toast.height.toFloat()
+                toast.alpha = 1f
+                bar?.setToastBackdrop(accentColor)
+                toast.animate().translationY(0f).setDuration(MetroMotion.DropdownEnterDuration)
+                    .setInterpolator(MetroMotion.Decel).withLayer().start()
             }
         }
         restartToastTimeout()
@@ -693,7 +1121,7 @@ class MetroAccessibilityService : AccessibilityService() {
         windowManager.updateViewLayout(toast, params)
     }
 
-    private fun dismissNotificationToast(animated: Boolean) {
+    private fun dismissNotificationToast(animated: Boolean, actionCompleted: Boolean = false) {
         toastTimeout?.let { handler.removeCallbacks(it) }
         toastTimeout = null
         val toast = notificationToast ?: return
@@ -702,7 +1130,8 @@ class MetroAccessibilityService : AccessibilityService() {
         try {
             val params = toast.layoutParams as WindowManager.LayoutParams
             params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
-            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             toast.isFocusable = false
             toast.isFocusableInTouchMode = false
             if (toast.parent != null) {
@@ -715,16 +1144,28 @@ class MetroAccessibilityService : AccessibilityService() {
             toast.releaseInput()
             if (toast.parent != null) windowManager.removeView(toast)
             if (notificationToast == null) {
-                bar?.setToastMode(false)
+                bar?.setToastBackdrop(null)
                 scheduleColorSample()
             }
+            updateCallStrip()
         }
         toast.animate().cancel()
-        if (animated) {
+        if (animated && actionCompleted) {
+            toast.pivotX = toast.width / 2f
+            toast.pivotY = 0f
+            toast.cameraDistance = toast.resources.displayMetrics.density * 1600f
+            toast.animate().rotationX(88f).alpha(0f)
+                .setDuration(260L).setInterpolator(MetroMotion.ToastEntrance)
+                .withLayer().withEndAction { finish() }.start()
+        } else if (animated) {
             toast.animate().translationY(-toast.height.toFloat())
-                .setDuration(200L).setInterpolator(MetroMotion.Accel).withEndAction { finish() }.start()
+                .setDuration(MetroMotion.DropdownExitDuration).setInterpolator(MetroMotion.Accel)
+                .withLayer().withEndAction { finish() }.start()
         } else finish()
     }
+
+    private fun navigationAccentEnabled() = getSharedPreferences("status_bar", MODE_PRIVATE)
+        .getBoolean("navigation_bar_accent", false)
 
     private fun requestAccentRefresh() {
         accentExecutor.execute {
@@ -739,12 +1180,19 @@ class MetroAccessibilityService : AccessibilityService() {
             }
             handler.post {
                 accentColor = color
-        updateCallStrip()
+                updateCallStrip()
+                navigationBar?.setAccentBackground(color.takeIf { navigationAccentEnabled() })
+                volumePanel?.let { panel ->
+                    panel.accent = color
+                    panel.setMusic(volumeMusic.takeUnless { lockScreenVisible || keyguardLocked() })
+                    panel.invalidate()
+                }
                 actionCenter?.setAccentColor(color)
-                notificationToast?.setAccentColor(color)
-                liveActivityPanel?.setAccentColor(color)
-                bar?.setLiveActivity(null, color)
-                bar?.setToastColor(color)
+                appSwitcherView?.setAccentColor(color)
+                notificationToast?.let {
+                    it.setAccentColor(color)
+                    bar?.setToastBackdrop(color)
+                }
             }
         }
     }
@@ -769,15 +1217,21 @@ class MetroAccessibilityService : AccessibilityService() {
 
     private fun applySharedAppearance(): Boolean {
         val app = foregroundPackage ?: return false
-        if (isHome()) return false
         val preferences = getSharedPreferences("shared_bar_appearance", MODE_PRIVATE)
         if (!preferences.contains("$app.color")) return false
         android.util.Log.i("SpartanBarShared", "apply app=$app color=${Integer.toHexString(preferences.getInt("$app.color", 0))}")
         bar?.setAppIconBrightness(if (preferences.contains("$app.dark_icons"))
             preferences.getBoolean("$app.dark_icons", false) else null)
-        bar?.setBarColor(preferences.getInt("$app.color", Color.BLACK))
+        bar?.setBarColor(if (transparentBackgroundEnabled()) Color.TRANSPARENT
+            else preferences.getInt("$app.color", Color.BLACK))
         return true
     }
+
+    private fun transparentBackgroundEnabled() = getSharedPreferences("status_bar", MODE_PRIVATE)
+        .getBoolean("transparent_background", false) || foregroundPackage?.let { app ->
+            getSharedPreferences("shared_bar_appearance", MODE_PRIVATE)
+                .getBoolean("$app.transparent_background", false)
+        } == true
 
     private fun defaultHomePackage(): String? {
         if (homePackageCached) return cachedHomePackage
@@ -791,7 +1245,22 @@ class MetroAccessibilityService : AccessibilityService() {
 
     private fun scheduleColorSample() {
         handler.removeCallbacks(sampleColor)
-        if (bar == null || actionCenterVisible || lockScreenVisible || notificationToast != null) return
+        if (bar == null || actionCenterVisible || appSwitcherView != null ||
+            lockScreenVisible || notificationToast != null) return
+        if (transparentBackgroundEnabled()) {
+            val app = foregroundPackage
+            val preferences = getSharedPreferences("shared_bar_appearance", MODE_PRIVATE)
+            val darkIcons = app?.takeIf { preferences.contains("$it.dark_icons") }?.let {
+                preferences.getBoolean("$it.dark_icons", false)
+            }
+            if (darkIcons != null) bar?.setAppIconBrightness(darkIcons)
+            bar?.setBarColor(Color.TRANSPARENT)
+            if (Build.VERSION.SDK_INT >= 30 && !isHome() && !isVideoApp()) {
+                sampleBurstUntil = SystemClock.uptimeMillis() + 1200L
+                handler.postDelayed(sampleColor, 100L)
+            }
+            return
+        }
         if (applySharedAppearance()) return
         // A transparent overlay belongs on Home; other apps get a stable black background.
         val isHome = isHome()
@@ -804,11 +1273,16 @@ class MetroAccessibilityService : AccessibilityService() {
         } else null
         bar?.setAppIconBrightness(darkIcons)
         bar?.setBarColor(if (isHome) Color.TRANSPARENT else Color.BLACK)
+        if (!isHome && Build.VERSION.SDK_INT >= 30 && !isVideoApp()) {
+            sampleBurstUntil = maxOf(sampleBurstUntil, SystemClock.uptimeMillis() + 3000L)
+            handler.postDelayed(sampleColor, 100L)
+        }
     }
 
     private fun captureStatusBarColor() {
         if (Build.VERSION.SDK_INT < 30 || bar == null || actionCenterVisible ||
-            lockScreenVisible || notificationToast != null || isVideoApp() || isHome()) return
+            appSwitcherView != null || lockScreenVisible || notificationToast != null ||
+            isVideoApp() || isHome()) return
         if (applySharedAppearance() || sampleInFlight ||
             SystemClock.uptimeMillis() < scrollingUntil) return
         val generation = colorGeneration
@@ -839,13 +1313,17 @@ class MetroAccessibilityService : AccessibilityService() {
                                         bitmap.getPixel((x + index % 3 - 1).coerceIn(0, bitmap.width - 1),
                                             (y + index / 3 - 1).coerceIn(0, bitmap.height - 1))
                                     }
-                                    val color = colorFilter.sample(StatusBarColorFilter.median(colors),
-                                        SystemClock.uptimeMillis(), generation)
+                                    val rawColor = StatusBarColorFilter.median(colors)
+                                    val color = colorFilter.sample(rawColor, SystemClock.uptimeMillis(), generation)
+                                    if (transparentBackgroundEnabled())
+                                        sampledBar?.setAppIconBrightness(Color.luminance(rawColor) > 0.5f)
                                     if (color != null) {
-                                        android.util.Log.d("SpartanBarColor",
-                                            "matched package=$foregroundPackage color=${Integer.toHexString(color)}")
-                                        matchedAppColor = color
-                                        sampledBar?.setBarColor(color)
+                                        if (!transparentBackgroundEnabled()) {
+                                            android.util.Log.d("SpartanBarColor",
+                                                "matched package=$foregroundPackage color=${Integer.toHexString(color)}")
+                                            matchedAppColor = color
+                                            sampledBar?.setBarColor(color)
+                                        }
                                         handler.removeCallbacks(sampleColor)
                                     }
                                 }
@@ -879,9 +1357,16 @@ class MetroAccessibilityService : AccessibilityService() {
         else android.util.Log.d("SpartanBarColor", "ignored non-activity window $eventPackage/${event.className}")
         // Recents / Samsung overlay launchers are transient: they must not replace Home or the app.
         val transient = eventPackage in TRANSIENT_PACKAGES && eventPackage != defaultHomePackage()
-        if (isActivityWindow && !transient && eventPackage != "com.android.systemui" && eventPackage != foregroundPackage) {
+        val isForegroundActivity = isActivityWindow && !transient && eventPackage != "com.android.systemui"
+        if (eventPackage == LOCK_SCREEN_PACKAGE && event.className?.toString() == "$LOCK_SCREEN_PACKAGE.GlanceActivity") {
+            setGlanceScreenVisible(true)
+        } else if (isForegroundActivity) {
+            setGlanceScreenVisible(false)
+        }
+        if (isForegroundActivity && eventPackage != foregroundPackage) {
             android.util.Log.d("SpartanBarColor", "foreground=$eventPackage previous=$foregroundPackage")
             foregroundPackage = eventPackage
+            appRequestsFullscreen = false
             homePackageCached = false
             colorGeneration++
             matchedAppColor = null
@@ -891,19 +1376,32 @@ class MetroAccessibilityService : AccessibilityService() {
             updateCallStrip()
         }
         restoreOverlayVisibility()
-        if (eventPackage == LOCK_SCREEN_PACKAGE) {
+        if (eventPackage == LOCK_SCREEN_PACKAGE || glanceScreenVisible) {
             setLockScreenVisible(true)
         } else if (eventPackage != "com.android.systemui") {
             setLockScreenVisible(false)
         }
+        if (isActivityWindow && eventPackage == foregroundPackage) scheduleTaskPreview(eventPackage)
         // Same-app window changes keep the current foreground package.
+        checkForegroundFullscreen()
         scheduleColorSample()
     }
 
     private fun restoreOverlayVisibility() {
-        // Overlay insets do not reliably describe the foreground app's fullscreen state.
-        fullscreenHidden = false
+        val wasHidden = fullscreenHidden
+        fullscreenHidden = glanceScreenVisible || (!lockScreenVisible && !keyguardLocked() &&
+            (appRequestsFullscreen || isLandscapeMediaOrGame()) && !isHome() &&
+            foregroundPackage != LOCK_SCREEN_PACKAGE)
         val currentBar = bar ?: return
+        if (fullscreenHidden) {
+            currentBar.visibility = View.GONE
+            if (!wasHidden && !glanceScreenVisible) {
+                closeActionCenter()
+                dismissNotificationToast(false)
+                hideVolumePanel()
+            }
+            return
+        }
         currentBar.alpha = 1f
         currentBar.visibility = View.VISIBLE
         val params = currentBar.layoutParams as? WindowManager.LayoutParams
@@ -912,20 +1410,98 @@ class MetroAccessibilityService : AccessibilityService() {
             params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             windowManager.updateViewLayout(currentBar, params)
         }
-        pullDownHandle?.visibility = View.VISIBLE
+        if (wasHidden) {
+            scheduleColorSample()
+            updateCallStrip()
+        }
     }
+
+    private fun checkForegroundFullscreen() {
+        val activePackage = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+        if (activePackage != null && activePackage != "com.android.systemui" &&
+            activePackage !in TRANSIENT_PACKAGES && activePackage != packageName &&
+            activePackage != foregroundPackage) {
+            foregroundPackage = activePackage
+            appRequestsFullscreen = false
+            homePackageCached = false
+            colorGeneration++
+            matchedAppColor = null
+        }
+        if (isLandscapeMediaOrGame()) {
+            restoreOverlayVisibility()
+            return
+        }
+        val shellAvailable = ShizukuBridge.available()
+        if (bar == null || lockScreenVisible || keyguardLocked() || !shellAvailable) {
+            if (appRequestsFullscreen) setAppRequestsFullscreen(false)
+            return
+        }
+        if (fullscreenCheckPending) return
+        fullscreenCheckPending = true
+        val configurationGeneration = fullscreenConfigurationGeneration
+        val checkedBar = bar
+        ShizukuBridge.foregroundFullscreenState { state ->
+            if (bar !== checkedBar) return@foregroundFullscreenState
+            fullscreenCheckPending = false
+            if (configurationGeneration != fullscreenConfigurationGeneration)
+                return@foregroundFullscreenState
+            if (lockScreenVisible || keyguardLocked()) return@foregroundFullscreenState
+            val (focusedPackage, fullscreen) = state ?: run {
+                setAppRequestsFullscreen(false)
+                return@foregroundFullscreenState
+            }
+            if (focusedPackage == "com.android.systemui" || focusedPackage in TRANSIENT_PACKAGES) {
+                setAppRequestsFullscreen(false)
+                return@foregroundFullscreenState
+            }
+            if (foregroundPackage != focusedPackage) {
+                foregroundPackage = focusedPackage
+                homePackageCached = false
+                colorGeneration++
+                matchedAppColor = null
+                scheduleColorSample()
+                updateCallStrip()
+            }
+            val shouldHide = fullscreen && focusedPackage != LOCK_SCREEN_PACKAGE && !isHome()
+            setAppRequestsFullscreen(shouldHide)
+        }
+    }
+
+    private fun setAppRequestsFullscreen(fullscreen: Boolean) {
+        appRequestsFullscreen = fullscreen
+        restoreOverlayVisibility()
+    }
+
+    private fun isLandscapeMediaOrGame(): Boolean =
+        resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE &&
+            (isVideoApp() || isGameApp())
+
+    private fun isGameApp(): Boolean = foregroundPackage?.let { app ->
+        runCatching { packageManager.getApplicationInfo(app, 0).category == android.content.pm.ApplicationInfo.CATEGORY_GAME }
+            .getOrDefault(false)
+    } ?: false
 
     private fun setLockScreenVisible(visible: Boolean) {
         if (lockScreenVisible == visible) return
         lockScreenVisible = visible
+        restoreOverlayVisibility()
+        updateNavigationBar()
         updateCallStrip()
         bar?.setLockScreenMode(visible)
         if (visible) {
+            removeAppSwitcherImmediately()
+            captureController?.releaseFocus()
             closeActionCenter()
             handler.removeCallbacks(sampleColor)
-            closeLiveActivityPanel()
             dismissNotificationToast(false)
         } else scheduleColorSample()
+    }
+
+    private fun setGlanceScreenVisible(visible: Boolean) {
+        if (glanceScreenVisible == visible) return
+        glanceScreenVisible = visible
+        updateBar()
+        updateCallStrip()
     }
     private var volumePanel: VolumePanelView? = null
     private val hideVolume = Runnable { hideVolumePanel() }
@@ -955,15 +1531,26 @@ class MetroAccessibilityService : AccessibilityService() {
     }
 
     private fun showVolumePanel(stream: Int) {
-        volumePanel?.let { it.focusStream = stream; it.accent = accentColor; it.invalidate(); pokeVolumeTimer(); return }
+        val music = volumeMusic.takeUnless { lockScreenVisible || keyguardLocked() }
+        volumePanel?.let {
+            it.focusStream = stream
+            it.accent = accentColor
+            it.setMusic(music)
+            it.invalidate()
+            pokeVolumeTimer()
+            return
+        }
         val inset = 0 // the panel window starts under the bar, which stays on top
         lateinit var panel: VolumePanelView
-        panel = VolumePanelView(this, inset, accentColor, stream, ::pokeVolumeTimer) { h ->
+        panel = VolumePanelView(this, inset, accentColor, stream, ::pokeVolumeTimer, onOpenMusic = { activity ->
+            if (NotificationAccessService.openNotification(this, activity.notification)) hideVolumePanel()
+        }) { h ->
             (panel.layoutParams as? WindowManager.LayoutParams)?.let { p ->
                 p.height = h
                 try { windowManager.updateViewLayout(panel, p) } catch (_: Exception) { }
             }
         }
+        panel.setMusic(music)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             panel.panelHeight(),
@@ -983,6 +1570,7 @@ class MetroAccessibilityService : AccessibilityService() {
             if (e.actionMasked == android.view.MotionEvent.ACTION_OUTSIDE) { hideVolumePanel(); true } else false
         }
         try { windowManager.addView(panel, params); volumePanel = panel } catch (_: Exception) { return }
+        updateCallStrip()
         // W10M keeps the status bar visible above the volume panel. The panel window begins
         // below the bar, so the bar never has to be re-added (no flicker); it just fades to the panel grey.
         bar?.setVolumeBackdrop(Color.rgb(0x2b, 0x2b, 0x2b))
@@ -994,8 +1582,9 @@ class MetroAccessibilityService : AccessibilityService() {
         val panel = volumePanel ?: return
         volumePanel = null
         panel.slideAway {
-            bar?.setVolumeBackdrop(null)
+            if (volumePanel == null) bar?.setVolumeBackdrop(null)
             try { windowManager.removeView(panel) } catch (_: Exception) { }
+            updateCallStrip()
         }
     }
 
@@ -1022,14 +1611,13 @@ class MetroAccessibilityService : AccessibilityService() {
 internal class MetroBarView(
     context: Context,
     private val onDrag: (Float, Boolean) -> Unit,
-    private val onLiveActivityTap: () -> Unit,
     private val onLowBattery: (Int) -> Unit
 ) : View(context) {
     companion object {
         const val SIGNAL_X = 22f
-        const val SLOT_DP = 22f
+        const val SLOT_DP = 25f
         // W10M glyphs read ~55% of bar height (measured from reference frames).
-        const val ICON_SCALE = 0.9f
+        const val ICON_SCALE = 1f
         // Keep the transparent sample pixel clear of the live chip and camera cutout.
         const val SAMPLE_X_FRACTION = 0.7f
     }
@@ -1037,6 +1625,11 @@ internal class MetroBarView(
     private val density = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val backgroundPaint = Paint()
+    private val sampleClearPaint = Paint().apply {
+        xfermode = android.graphics.PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
+    private val switcherWallpaperPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val switcherDimPaint = Paint().apply { color = Color.argb(150, 0, 0, 0) }
     private val signalIcons = listOf(
         R.drawable.mdl2_signal_0, R.drawable.mdl2_signal_1, R.drawable.mdl2_signal_2,
         R.drawable.mdl2_signal_3, R.drawable.mdl2_signal_4
@@ -1062,9 +1655,10 @@ internal class MetroBarView(
         R.drawable.metro_battery_saver_2, R.drawable.metro_battery_saver_3
     ).map { requireNotNull(ContextCompat.getDrawable(context, it)) }
     private var barColor = Color.BLACK
-    private var chipAnimator: android.animation.ValueAnimator? = null
-    private var chipReveal = 0f
-    private var targetActivityKey: String? = null
+    private var switcherWallpaper: Bitmap? = null
+    private var switcherWallpaperHeight = 0
+    private var switcherWallpaperMode = false
+    private var showBatteryPercentage = true
     private var iconColor = Color.WHITE
     private var callAccent: Int? = null
 
@@ -1077,59 +1671,6 @@ internal class MetroBarView(
         invalidate()
     }
     private var lockScreenMode = false
-    private var toastMode = false
-    private var toastColor = Color.rgb(0, 120, 215)
-    private var liveActivity: MetroLiveActivity? = null
-    private var liveAccent = Color.rgb(0, 120, 215)
-    private var musicTitle: String? = null
-    private var musicArt: Drawable? = null
-
-    fun setMusicTrack(title: String?, art: Drawable?) {
-        if (musicTitle == title && musicArt === art) return
-        musicTitle = title
-        musicArt = art
-        invalidate()
-    }
-
-    fun setLiveActivity(activity: MetroLiveActivity?, accent: Int) {
-        liveAccent = Color.rgb(Color.red(accent), Color.green(accent), Color.blue(accent))
-        val key = activity?.notification?.key
-        if (targetActivityKey == key) {
-            if (activity != null) liveActivity = activity
-            invalidate()
-            return
-        }
-        targetActivityKey = key
-        chipAnimator?.cancel()
-        if (activity != null) liveActivity = activity
-        chipAnimator = android.animation.ValueAnimator.ofFloat(chipReveal,
-            if (activity != null) 1f else 0f).apply {
-            duration = 180L
-            interpolator = MetroMotion.Decel
-            addUpdateListener {
-                chipReveal = it.animatedValue as Float
-                if (chipReveal == 0f && targetActivityKey == null) liveActivity = null
-                invalidate()
-            }
-            start()
-        }
-    }
-
-    fun setToastColor(color: Int) {
-        toastColor = Color.rgb(Color.red(color), Color.green(color), Color.blue(color))
-        if (toastMode) {
-            updateIconColor()
-            invalidate()
-        }
-    }
-
-    fun setToastMode(enabled: Boolean) {
-        if (toastMode == enabled) return
-        toastMode = enabled
-        updateIconColor()
-        invalidate()
-    }
-
     private var appDarkIcons: Boolean? = null
     fun setAppIconBrightness(darkIcons: Boolean?) {
         if (appDarkIcons == darkIcons) return
@@ -1140,10 +1681,10 @@ internal class MetroBarView(
 
     private fun updateIconColor() {
         iconColor = when {
+            toastBackdrop != null -> if (Color.luminance(toastBackdrop!!) > 0.179f) Color.BLACK else Color.WHITE
             lockScreenMode -> Color.WHITE
-            callAccent != null && !toastMode -> Color.WHITE
-            volumeBackdrop != null && !toastMode -> Color.WHITE
-            toastMode -> if (Color.luminance(toastColor) > 0.5) Color.BLACK else Color.WHITE
+            callAccent != null -> Color.WHITE
+            volumeBackdrop != null -> Color.WHITE
             else -> if (appDarkIcons ?: (Color.luminance(barColor) > 0.5)) Color.BLACK else Color.WHITE
         }
     }
@@ -1157,6 +1698,16 @@ internal class MetroBarView(
 
     /** Volume panel colour shown behind the status icons while the panel is open. */
     private var volumeBackdrop: Int? = null
+    private var toastBackdrop: Int? = null
+
+    fun setToastBackdrop(color: Int?) {
+        val opaque = color?.let { Color.rgb(Color.red(it), Color.green(it), Color.blue(it)) }
+        if (toastBackdrop == opaque) return
+        toastBackdrop = opaque
+        updateIconColor()
+        invalidate()
+    }
+
     fun setVolumeBackdrop(color: Int?) {
         if (volumeBackdrop == color) return
         volumeBackdrop = color
@@ -1191,6 +1742,25 @@ internal class MetroBarView(
         barColor = target
         updateIconColor()
         fadeBackground()
+    }
+
+    fun setSwitcherWallpaper(bitmap: Bitmap?, contentHeight: Int) {
+        switcherWallpaperMode = true
+        switcherWallpaper = bitmap
+        switcherWallpaperHeight = contentHeight
+        invalidate()
+    }
+
+    fun clearSwitcherWallpaper() {
+        switcherWallpaperMode = false
+        switcherWallpaper = null
+        invalidate()
+    }
+
+    fun setBatteryPercentageVisible(visible: Boolean) {
+        if (showBatteryPercentage == visible) return
+        showBatteryPercentage = visible
+        invalidate()
     }
     private val clock = SimpleDateFormat("h:mm", Locale.getDefault())
     private val date = Date()
@@ -1240,7 +1810,6 @@ internal class MetroBarView(
     }
 
     private var dragStartY = 0f
-    private var dragStartX = 0f
 
 
     init {
@@ -1251,7 +1820,6 @@ internal class MetroBarView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                dragStartX = event.x
                 dragStartY = event.rawY
                 return true
             }
@@ -1262,13 +1830,6 @@ internal class MetroBarView(
             }
             MotionEvent.ACTION_UP -> {
                 val distance = (event.rawY - dragStartY).coerceAtLeast(0f)
-                if (liveActivity != null && !lockScreenMode && !toastMode && callAccent == null &&
-                    kotlin.math.abs(event.rawY - dragStartY) < 10f * density &&
-                    dragStartX >= liveChipLeft() && dragStartX <= liveChipRight()) {
-                    performClick()
-                    onLiveActivityTap()
-                    return true
-                }
                 val quickFlick = distance >= 10f * density &&
                     event.eventTime - event.downTime <= 350L
                 onDrag(if (quickFlick) maxOf(distance, 32f * density) else distance, true)
@@ -1283,38 +1844,6 @@ internal class MetroBarView(
     }
 
     override fun performClick(): Boolean = super.performClick()
-
-    private fun liveChipLeft() = (wifiSlotX() + 28f) * density
-
-    private fun chipLimit(): Float {
-        val cutoutLeft = if (Build.VERSION.SDK_INT >= 28) {
-            rootWindowInsets?.displayCutout?.boundingRects
-                ?.filter { it.top < height }?.minOfOrNull { it.left }?.toFloat()
-        } else null
-        return minOf((cutoutLeft ?: width.toFloat()) - 6f * density, width - 100f * density)
-            .coerceAtLeast(liveChipLeft() + 42f * density)
-    }
-
-    private fun liveChipRight(): Float {
-        val activity = liveActivity
-        val limit = chipLimit()
-        if (activity == null) return minOf(liveChipLeft() + 88f * density, limit)
-        if (activity.kind != MetroLiveActivity.Kind.MUSIC) {
-            paint.textSize = 11f * density
-            paint.typeface = MetroFont.semibold(context)
-            val prefix = if (activity.kind == MetroLiveActivity.Kind.ALARM ||
-                activity.kind == MetroLiveActivity.Kind.CALL) "" else "\u25f7 "
-            val text = prefix + activity.compactText()
-            val wanted = liveChipLeft() + 16f * density + paint.measureText(text)
-            return wanted.coerceIn(liveChipLeft() + 42f * density, limit)
-        }
-        paint.textSize = 11f * density
-        paint.typeface = MetroFont.semibold(context)
-        val artWidth = if (musicArt != null) 18f * density else 0f
-        val text = (if (musicArt != null) "" else "\u266b ") + (musicTitle ?: activity.title)
-        val wanted = liveChipLeft() + 12f * density + artWidth + paint.measureText(text)
-        return wanted.coerceIn(liveChipLeft() + 42f * density, limit)
-    }
 
     private var mobileGeneration: String? = null
     private val telephonyCallback = if (Build.VERSION.SDK_INT >= 31) {
@@ -1409,7 +1938,6 @@ internal class MetroBarView(
     }
 
     override fun onDetachedFromWindow() {
-        chipAnimator?.cancel()
         context.unregisterReceiver(batteryReceiver)
         context.unregisterReceiver(statusReceiver)
         connectivity.unregisterNetworkCallback(networkCallback)
@@ -1433,11 +1961,29 @@ internal class MetroBarView(
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         val h = height.toFloat()
         val centerY = h / 2f
-        if (!lockScreenMode) {
-            backgroundPaint.color = if (toastMode) toastColor else callAccent ?: shownBackground ?: volumeBackdrop ?: barColor
+        if (switcherWallpaperMode) {
+            canvas.drawColor(Color.BLACK)
+            switcherWallpaper?.let { bitmap ->
+                val scale = maxOf(width.toFloat() / bitmap.width,
+                    switcherWallpaperHeight.toFloat() / bitmap.height)
+                val imageWidth = bitmap.width * scale
+                val imageHeight = bitmap.height * scale
+                val left = (width - imageWidth) / 2f
+                val top = (switcherWallpaperHeight - imageHeight) / 2f
+                canvas.drawBitmap(bitmap, null,
+                    RectF(left, top, left + imageWidth, top + imageHeight), switcherWallpaperPaint)
+            }
+            canvas.drawRect(0f, 0f, width.toFloat(), h, switcherDimPaint)
+        } else if (!lockScreenMode || toastBackdrop != null) {
+            backgroundPaint.color = toastBackdrop ?: callAccent ?: shownBackground ?: volumeBackdrop ?: barColor
             // Solid fill. Put the 3x3 clear at SAMPLE_X_FRACTION back before
             // captureStatusBarColor is scheduled again, or it samples this overlay.
             canvas.drawRect(0f, 0f, width.toFloat(), h, backgroundPaint)
+        }
+        if (!lockScreenMode && !switcherWallpaperMode && toastBackdrop == null &&
+            callAccent == null && volumeBackdrop == null) {
+            val sampleX = width * SAMPLE_X_FRACTION
+            canvas.drawRect(sampleX - 1f, centerY - 1f, sampleX + 2f, centerY + 2f, sampleClearPaint)
         }
         paint.color = iconColor
         paint.style = Paint.Style.FILL
@@ -1449,60 +1995,6 @@ internal class MetroBarView(
         val right = width - 14f * density
         val timeWidth = if (lockScreenMode) 0f else paint.measureText(time)
         if (!lockScreenMode) canvas.drawText(time, right - timeWidth, baseline, paint)
-
-        liveActivity?.takeIf { !lockScreenMode && !toastMode && callAccent == null }?.let { activity ->
-            val left = liveChipLeft()
-            val chipRight = liveChipRight()
-            if (chipRight - left >= 42f * density) {
-                val halfHeight = minOf(10f * density, centerY - density)
-                canvas.saveLayerAlpha(left, 0f, chipRight, h, (chipReveal * 255).toInt())
-                canvas.translate(0f, (1f - chipReveal) * 5f * density)
-                backgroundPaint.color = liveAccent
-                canvas.drawRoundRect(left, centerY - halfHeight, chipRight,
-                    centerY + halfHeight, 4f * density, 4f * density, backgroundPaint)
-                paint.color = Color.WHITE
-                paint.textSize = 11f * density
-                paint.typeface = MetroFont.semibold(context)
-                val music = activity.kind == MetroLiveActivity.Kind.MUSIC
-                var textLeft = left + 6f * density
-                if (music) musicArt?.let { art ->
-                    val size = (14f * density).toInt()
-                    val artLeft = textLeft.toInt()
-                    val artTop = (centerY - size / 2f).toInt()
-                    val previous = art.copyBounds()
-                    art.setBounds(artLeft, artTop, artLeft + size, artTop + size)
-                    art.draw(canvas)
-                    art.bounds = previous
-                    textLeft += size + 4f * density
-                }
-                val prefix = when {
-                    music && musicArt != null -> ""
-                    music -> "\u266b "
-                    activity.kind == MetroLiveActivity.Kind.ALARM -> ""
-                    activity.kind == MetroLiveActivity.Kind.CALL -> ""
-                    else -> "\u25f7 "
-                }
-                val body = if (music) musicTitle ?: activity.compactText() else activity.compactText()
-                var label = prefix + body
-                val available = chipRight - textLeft - 6f * density
-                val ellipsis = "\u2026"
-                if (music && paint.measureText(label) > available &&
-                    available > paint.measureText(ellipsis)) {
-                    while (label.isNotEmpty() && paint.measureText(label + ellipsis) > available)
-                        label = label.dropLast(1)
-                    label += ellipsis
-                } else if (!music) {
-                    while (label.length > prefix.length && paint.measureText(label) > available)
-                        label = label.dropLast(1)
-                }
-                val labelBaseline = centerY - (paint.ascent() + paint.descent()) / 2f
-                val labelX = if (music) textLeft else
-                    left + (chipRight - left - paint.measureText(label)) / 2f
-                canvas.drawText(label, labelX, labelBaseline, paint)
-                canvas.restore()
-                paint.color = iconColor
-            }
-        }
 
         val capabilities = wifiNetworks.values.firstOrNull {
             it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
@@ -1564,6 +2056,14 @@ internal class MetroBarView(
             right - timeWidth - 22f * density
         val savedColor = iconColor
         if (batteryLevel <= 15 && !charging && !powerSave) iconColor = Color.rgb(240, 65, 65)
+        paint.color = iconColor
+        paint.textSize = 13f * density
+        paint.typeface = MetroFont.regular(context)
+        if (showBatteryPercentage) {
+            val batteryPercentage = "$batteryLevel%"
+            canvas.drawText(batteryPercentage,
+                batteryCenterX - 18f * density - paint.measureText(batteryPercentage), baseline, paint)
+        }
         drawIcon(canvas, batteryIcon, batteryCenterX, centerY, 50f, true)
         iconColor = savedColor
     }
@@ -1588,7 +2088,6 @@ internal class MetroBarView(
         return out
     }
 
-    private fun wifiSlotX(): Float = SIGNAL_X + SLOT_DP * (1 + leftExtras().size)
 
     private fun drawWifiSignal(canvas: Canvas, x: Float, y: Float, level: Int) {
         drawIcon(canvas, wifiIcon, x, y, 36f, false)

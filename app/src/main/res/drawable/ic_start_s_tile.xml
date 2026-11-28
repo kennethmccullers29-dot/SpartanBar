@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- S tile — Spartan Start navbar glyph (original, not Windows logo) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M5.25,2.75 H18.75 A2.75,2.75 0 0 1 21.5,5.5 V18.5 A2.75,2.75 0 0 1 18.75,21.25 H5.25 A2.75,2.75 0 0 1 2.5,18.5 V5.5 A2.75,2.75 0 0 1 5.25,2.75 Z M6.35,4.85 H17.65 A1.15,1.15 0 0 1 18.8,6.0 V18.0 A1.15,1.15 0 0 1 17.65,19.15 H6.35 A1.15,1.15 0 0 1 5.2,18.0 V6.0 A1.15,1.15 0 0 1 6.35,4.85 Z"/>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M7.6,7.5 H16.4 V9.7 H7.6 Z M7.6,9.7 H9.85 V12.35 H7.6 Z M7.6,12.35 H16.4 V14.55 H7.6 Z M14.15,14.55 H16.4 V17.2 H14.15 Z M7.6,17.2 H16.4 V19.4 H7.6 Z"/>
+</vector>

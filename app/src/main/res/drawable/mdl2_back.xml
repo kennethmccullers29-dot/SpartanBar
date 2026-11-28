@@ -1,0 +1,10 @@
+<!-- fluent-mdl2:back, Microsoft Corporation, MIT -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="2048"
+    android:viewportHeight="2048">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2048,1088H250l787,787l-90,90L6,1024L947,83l90,90l-787,787h1798z" />
+</vector>

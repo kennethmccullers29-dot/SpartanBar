@@ -60,6 +60,7 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
     }
     lint {
         // MainActivity extends ComponentActivity, so Fragment's old activity-result callback warning is a false positive.
@@ -80,6 +81,8 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

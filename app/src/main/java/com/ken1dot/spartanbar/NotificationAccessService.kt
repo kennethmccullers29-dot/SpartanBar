@@ -1,6 +1,7 @@
 package com.ken1dot.spartanbar
 
 import android.app.ActivityOptions
+import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import android.os.Build
@@ -10,6 +11,8 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 
 class NotificationAccessService : NotificationListenerService() {
+    private val postedContent = mutableMapOf<String, ToastContent>()
+
     companion object {
         var instance: NotificationAccessService? = null
             private set
@@ -45,22 +48,56 @@ class NotificationAccessService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        postedContent.clear()
+        try {
+            activeNotifications.orEmpty().forEach { postedContent[it.key] = ToastContent.from(it.notification) }
+        } catch (_: SecurityException) {
+            // Access can be revoked during listener startup.
+        }
         instance = this
         notifyChanged()
     }
 
     override fun onListenerDisconnected() {
         instance = null
+        postedContent.clear()
         notifyChanged()
         super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn != null) {
+            val content = ToastContent.from(sbn.notification)
+            val previous = postedContent.put(sbn.key, content)
+            val silentUpdate = previous != null &&
+                sbn.notification.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0
+            if (previous != content && !silentUpdate) onPosted?.invoke(sbn)
+        }
         notifyChanged()
-        if (sbn != null) mainHandler.post { onPosted?.invoke(sbn) }
     }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification?) = notifyChanged()
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        if (sbn != null) postedContent.remove(sbn.key)
+        notifyChanged()
+    }
+
+    private data class ToastContent(val title: String?, val body: String?, val messageTime: Long?) {
+        companion object {
+            fun from(notification: Notification): ToastContent {
+                val extras = notification.extras
+                val latestMessage = androidx.core.app.NotificationCompat.MessagingStyle
+                    .extractMessagingStyleFromNotification(notification)?.messages?.lastOrNull()
+                val body = listOf(Notification.EXTRA_TEXT, Notification.EXTRA_BIG_TEXT)
+                    .firstNotNullOfOrNull { extras.getCharSequence(it)?.toString()?.takeIf(String::isNotBlank) }
+                    ?: extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.joinToString("\n")
+                return ToastContent(
+                    extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+                    latestMessage?.text?.toString() ?: body,
+                    latestMessage?.timestamp
+                )
+            }
+        }
+    }
 
     fun dismissNotifications(keys: Array<String>) {
         if (keys.isEmpty()) return
