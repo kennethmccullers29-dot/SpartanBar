@@ -1,0 +1,11 @@
+SuperShade adaptation attribution
+
+Source: https://github.com/thejaustin/SuperShade
+Commit: 2d423cb46148172726f988c1a670891b6771be03
+File: app/src/main/java/com/supershade/service/SuperShadeAccessibilityService.kt
+Original contributors: thejaustin and the SuperShade contributors.
+The upstream README declares Apache 2.0; the license text is included here.
+
+Adapted portions: accessibility capture window flags, transient-bars behavior,
+gesture direction and threshold handling, release velocity, cancellation cleanup,
+and refresh-rate preference. SpartanBar retains its own panel and 24dp trigger.
