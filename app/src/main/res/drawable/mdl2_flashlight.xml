@@ -1,0 +1,16 @@
+<!-- fluent-mdl2:flashlight, from Iconify's MIT licensed Microsoft icon set. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="2048"
+    android:viewportHeight="2048">
+    <group
+        android:scaleX="0.5"
+        android:scaleY="0.5"
+        android:pivotX="1024"
+        android:pivotY="1024">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M2048 384v1152h-475l-256-256H0V640h1317l256-256zM128 1152h1152V768H128zm1499 256h37V512h-37l-219 219v458zm293-896h-128v896h128zm-832 384q26 0 45 19t19 45t-19 45t-45 19t-45-19t-19-45t19-45t45-19z" />
+    </group>
+</vector>

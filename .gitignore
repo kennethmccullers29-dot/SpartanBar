@@ -21,3 +21,4 @@ keystore.properties
 *backup*
 .video-analysis/
 reference-analysis/
+!app/src/main/res/xml/backup_rules.xml

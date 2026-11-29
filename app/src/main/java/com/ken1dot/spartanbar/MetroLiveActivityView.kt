@@ -494,7 +494,7 @@ internal class MetroLiveActivityView(
 internal class MetroNowPlayingView(
     context: Context,
     private val onOpen: (MetroLiveActivity) -> Unit,
-    private val onTrack: (String?, Drawable?) -> Unit
+    private val compact: Boolean = false
 ) : LinearLayout(context) {
     private val density = resources.displayMetrics.density
     private val accentEdge = View(context)
@@ -502,20 +502,20 @@ internal class MetroNowPlayingView(
     private val artFallback = TextView(context).apply {
         gravity = Gravity.CENTER
         text = "\u266b"
-        textSize = 28f
+        textSize = if (compact) 18f else 28f
         typeface = MetroFont.light(context)
         setTextColor(Color.WHITE)
     }
     private val artFrame = FrameLayout(context)
     private val heading = TextView(context).apply {
-        textSize = 17f
-        typeface = MetroFont.light(context)
+        textSize = if (compact) 15f else 17f
+        typeface = if (compact) MetroFont.regular(context) else MetroFont.light(context)
         setTextColor(Color.WHITE)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
     private val artist = TextView(context).apply {
-        textSize = 13f
+        textSize = if (compact) 12f else 13f
         typeface = MetroFont.light(context)
         setTextColor(Color.LTGRAY)
         maxLines = 1
@@ -546,39 +546,44 @@ internal class MetroNowPlayingView(
 
     init {
         orientation = HORIZONTAL
-        setBackgroundColor(Color.rgb(44, 44, 44))
         visibility = GONE
-        accentEdge.setBackgroundColor(accent)
-        addView(accentEdge, LayoutParams(dp(4), LayoutParams.MATCH_PARENT))
+        if (!compact) {
+            setBackgroundColor(Color.rgb(44, 44, 44))
+            accentEdge.setBackgroundColor(accent)
+            addView(accentEdge, LayoutParams(dp(4), LayoutParams.MATCH_PARENT))
+        }
         val column = LinearLayout(context).apply { orientation = VERTICAL }
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(12), dp(4), dp(8))
+            if (compact) setPaddingRelative(dp(17), dp(6), dp(8), dp(6))
+            else setPadding(dp(12), dp(12), dp(4), dp(8))
         }
-        artFrame.addView(artwork, FrameLayout.LayoutParams(dp(72), dp(72)))
-        artFallback.setBackgroundColor(accent)
-        artFrame.addView(artFallback, FrameLayout.LayoutParams(dp(72), dp(72)))
+        val artSize = dp(if (compact) 36 else 72)
+        artFrame.addView(artwork, FrameLayout.LayoutParams(artSize, artSize))
+        artFallback.setBackgroundColor(if (compact) Color.rgb(61, 61, 61) else accent)
+        artFrame.addView(artFallback, FrameLayout.LayoutParams(artSize, artSize))
         val open = { activity?.let(onOpen) }
         artFrame.setOnClickListener { open() }
         heading.setOnClickListener { open() }
-        row.addView(artFrame, LayoutParams(dp(72), dp(72)))
+        row.addView(artFrame, LayoutParams(artSize, artSize))
         val textColumn = LinearLayout(context).apply { orientation = VERTICAL }
         textColumn.addView(heading)
         textColumn.addView(artist, LayoutParams(LayoutParams.MATCH_PARENT,
             LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2) })
         row.addView(textColumn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-            leftMargin = dp(12)
-            rightMargin = dp(4)
+            marginStart = dp(if (compact) 10 else 12)
+            marginEnd = dp(4)
         })
         row.addView(controls, LayoutParams(LayoutParams.WRAP_CONTENT, dp(44)))
         column.addView(row)
-        column.addView(progress, LayoutParams(LayoutParams.MATCH_PARENT, dp(28)))
+        if (!compact) column.addView(progress, LayoutParams(LayoutParams.MATCH_PARENT, dp(28)))
         addView(column, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
     }
 
     fun setAccent(color: Int) {
         accent = Color.rgb(Color.red(color), Color.green(color), Color.blue(color))
+        if (compact) return
         accentEdge.setBackgroundColor(accent)
         artFallback.setBackgroundColor(accent)
         progress.setAccentColor(accent)
@@ -588,7 +593,6 @@ internal class MetroNowPlayingView(
         activity = null
         detachController()
         controller = null
-        onTrack(null, null)
     }
 
     fun setSession(value: MetroLiveActivity, color: Int) {
@@ -607,6 +611,7 @@ internal class MetroNowPlayingView(
     }
 
     fun tick() {
+        if (compact) return
         val state = controller?.playbackState
         val duration = controller?.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
         val hasProgress = duration > 0 && state != null && state.position >= 0
@@ -640,7 +645,6 @@ internal class MetroNowPlayingView(
         artwork.setImageDrawable(art)
         artwork.visibility = if (art != null) VISIBLE else GONE
         artFallback.visibility = if (art != null) GONE else VISIBLE
-        onTrack(title, art)
     }
 
     private fun buildControls() {

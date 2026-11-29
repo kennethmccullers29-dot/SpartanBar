@@ -1,29 +1,34 @@
 package com.ken1dot.spartanbar
 
-import android.animation.LayoutTransition
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.service.notification.StatusBarNotification
 import android.text.InputType
 import android.text.TextUtils
+import android.transition.ChangeBounds
+import android.transition.Fade
+import android.transition.TransitionManager
+import android.transition.TransitionSet
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.graphics.ColorUtils
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 /**
- * Windows 10 Mobile toast: compact banner with a dark grabber that pulls open
- * into the inline-reply sheet (white box + message glyph + chevron).
+ * Windows 10 Mobile toast with an accent strip and inline notification actions.
  */
 internal class MetroNotificationToastView(
     context: Context,
@@ -31,7 +36,9 @@ internal class MetroNotificationToastView(
     allowReply: Boolean,
     onOpen: () -> Unit,
     private val onDismiss: () -> Unit,
-    private val onExpandedChanged: (Boolean) -> Unit
+    private val onActionCompleted: () -> Unit,
+    private val onExpandedChanged: (Boolean) -> Unit,
+    private val onReplyRequested: () -> Unit
 ) : LinearLayout(context) {
     private val density = resources.displayMetrics.density
     private var touchStartY = 0f
@@ -43,17 +50,28 @@ internal class MetroNotificationToastView(
     private val titleView: android.widget.TextView
     private val bodyView: android.widget.TextView?
     private val iconView: ImageView
-    private val iconTile: FrameLayout
     private val replyRow: LinearLayout?
     private val replyField: EditText?
     private val sendView: ImageView?
     private val handleStrip: FrameLayout
-    private val grabber: View
     private val chevron: ImageView
     private val replyAction =
         if (allowReply) NotificationReply.action(notification.notification) else null
-    private val canExpand = replyAction != null ||
-        (messageText(notification)?.length ?: 0) > 48
+    private val actions = if (allowReply) notification.notification.actions.orEmpty().filter {
+        it.actionIntent != null && it.remoteInputs.isNullOrEmpty() && !it.title.isNullOrBlank() &&
+            (Build.VERSION.SDK_INT < 31 || !it.isAuthenticationRequired)
+    }.take(3) else emptyList()
+    private val expandedText = notification.notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+        ?.takeIf { it.isNotBlank() }
+    private val canExpand get() = replyAction != null || actions.isNotEmpty() || expandedText != null ||
+        bodyView?.layout?.let { layout ->
+            layout.lineCount > 0 && layout.getEllipsisCount(layout.lineCount - 1) > 0
+        } == true
+    private val actionsRow = LinearLayout(context).apply {
+        visibility = GONE
+        setPadding(dp(10), 0, dp(10), dp(8))
+    }
+    private val compactText: CharSequence?
 
     init {
         orientation = VERTICAL
@@ -61,13 +79,6 @@ internal class MetroNotificationToastView(
         isFocusable = false
         descendantFocusability = FOCUS_AFTER_DESCENDANTS
         elevation = 0f
-        layoutTransition = LayoutTransition().apply {
-            setDuration(LayoutTransition.CHANGING, 180L)
-            setDuration(LayoutTransition.APPEARING, 180L)
-            setDuration(LayoutTransition.DISAPPEARING, 140L)
-            setInterpolator(LayoutTransition.CHANGING, MetroMotion.Decel)
-            enableTransitionType(LayoutTransition.CHANGING)
-        }
 
         val appName = try {
             context.packageManager.getApplicationLabel(
@@ -80,6 +91,7 @@ internal class MetroNotificationToastView(
             .getCharSequence(Notification.EXTRA_TITLE)?.toString()
             ?.takeIf { it.isNotBlank() } ?: appName
         val message = messageText(notification)?.takeUnless { it == title }
+        compactText = message
 
         val body = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -87,7 +99,6 @@ internal class MetroNotificationToastView(
             setPadding(dp(10), dp(8), dp(12), dp(6))
         }
 
-        iconTile = FrameLayout(context)
         iconView = ImageView(context).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             val drawable = try {
@@ -97,8 +108,7 @@ internal class MetroNotificationToastView(
             } ?: context.getDrawable(R.drawable.metro_message)?.mutate()
             setImageDrawable(drawable)
         }
-        iconTile.addView(iconView, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
-        body.addView(iconTile, LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) })
+        body.addView(iconView, LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) })
 
         val textColumn = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -168,9 +178,6 @@ internal class MetroNotificationToastView(
                     } else false
                 }
                 setOnClickListener { requestReplyFocus() }
-                setOnFocusChangeListener { _, hasFocus ->
-                    if (hasFocus) onExpandedChanged(true)
-                }
             }
             replyField = field
             val fieldChrome = FrameLayout(context).apply {
@@ -203,29 +210,59 @@ internal class MetroNotificationToastView(
             replyRow = null
         }
 
-        grabber = View(context)
+        actions.forEachIndexed { index, action ->
+            actionsRow.addView(TextView(context).apply {
+                text = action.title
+                textSize = 14f
+                typeface = MetroFont.regular(context)
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.rgb(63, 63, 63))
+                gravity = Gravity.CENTER
+                minHeight = dp(44)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setOnClickListener {
+                    try {
+                        action.actionIntent.send()
+                        onActionCompleted()
+                    } catch (_: PendingIntent.CanceledException) {
+                        onDismiss()
+                    }
+                }
+            }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (index > 0) marginStart = dp(4)
+            })
+        }
+        addView(actionsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
         chevron = ImageView(context).apply {
             setImageResource(R.drawable.metro_chevron_up)
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
-            visibility = GONE
+            rotation = 180f
         }
         handleStrip = FrameLayout(context).apply {
-            // Keep the strip taller than the glyph so Gravity.CENTER can actually center it.
-            addView(grabber, FrameLayout.LayoutParams(dp(32), dp(3), Gravity.CENTER))
-            addView(chevron, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            addView(chevron, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
             setOnClickListener {
                 if (!canExpand) return@setOnClickListener
                 if (expanded) collapse() else expand(focus = replyAction != null)
             }
+            setOnTouchListener { _, event -> handleGesture(event) }
         }
-        addView(handleStrip, LayoutParams(LayoutParams.MATCH_PARENT, dp(28)))
+        addView(handleStrip, LayoutParams(LayoutParams.MATCH_PARENT, dp(20)))
 
         contentDescription = "$appName notification: $title${message?.let { ", $it" } ?: ""}"
         applyAccent(accent)
         setOnClickListener { if (!expanded) onOpen() }
         setOnTouchListener { _, event -> handleGesture(event) }
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            setPadding(cutout.left, 0, cutout.right, 0)
+            insets
+        }
         updateHandleMark()
+        bodyView?.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateHandleMark() }
     }
 
     private fun handleGesture(event: MotionEvent): Boolean {
@@ -280,19 +317,14 @@ internal class MetroNotificationToastView(
 
     fun expand(focus: Boolean) {
         if (expanded || !canExpand) return
+        animateExpansion(expand = true)
         expanded = true
-        bodyView?.maxLines = if (replyAction != null) 4 else Int.MAX_VALUE
-        replyRow?.let { row ->
-            row.alpha = 0f
-            row.translationY = -dp(8).toFloat()
-            row.visibility = VISIBLE
-            row.animate().alpha(1f).translationY(0f).setDuration(180L)
-                .setInterpolator(MetroMotion.Decel).start()
+        bodyView?.apply {
+            text = expandedText ?: compactText
+            maxLines = if (replyAction != null) 4 else 8
         }
-        chevron.rotation = 180f
-        chevron.animate().rotation(0f).setDuration(180L)
-            .setInterpolator(MetroMotion.Decel).start()
-        applyIconChrome()
+        actionsRow.visibility = if (actions.isEmpty()) GONE else VISIBLE
+        replyRow?.visibility = VISIBLE
         updateHandleMark()
         onExpandedChanged(true)
         if (focus && replyAction != null) requestReplyFocus()
@@ -300,31 +332,39 @@ internal class MetroNotificationToastView(
 
     fun collapse() {
         if (!expanded) return
+        animateExpansion(expand = false)
         expanded = false
         hideKeyboard()
         replyField?.clearFocus()
-        bodyView?.maxLines = 2
-        replyRow?.let { row ->
-            row.animate().alpha(0f).translationY(-dp(6).toFloat()).setDuration(140L).setInterpolator(MetroMotion.Accel)
-                .withEndAction {
-                    row.visibility = GONE
-                    row.alpha = 1f
-                    row.translationY = 0f
-                }.start()
+        bodyView?.apply {
+            text = compactText
+            maxLines = 2
         }
-        applyIconChrome()
+        actionsRow.visibility = GONE
+        replyRow?.visibility = GONE
         updateHandleMark()
         onExpandedChanged(false)
     }
 
+    private fun animateExpansion(expand: Boolean) {
+        val duration = 220L
+        TransitionManager.beginDelayedTransition(this, TransitionSet().apply {
+            addTransition(ChangeBounds())
+            addTransition(Fade().apply {
+                replyRow?.let(::addTarget)
+                addTarget(actionsRow)
+            })
+            setDuration(duration)
+            setInterpolator(MetroMotion.ToastSlide)
+        })
+        chevron.animate().rotation(if (expand) 0f else 180f)
+            .setDuration(duration).setInterpolator(MetroMotion.ToastSlide).start()
+    }
+
     fun requestReplyFocus() {
         val field = replyField ?: return
-        if (!expanded) {
-            expand(focus = false)
-            onExpandedChanged(true)
-        } else {
-            onExpandedChanged(true)
-        }
+        if (!expanded) expand(focus = false)
+        onReplyRequested()
         val generation = ++focusRequestGeneration
         // Window flags update in onExpandedChanged; wait a couple frames before IME.
         field.post {
@@ -357,7 +397,7 @@ internal class MetroNotificationToastView(
             return
         }
         releaseInput()
-        if (NotificationReply.send(context, action, text)) onDismiss()
+        if (NotificationReply.send(context, action, text)) onActionCompleted()
     }
 
     fun setAccentColor(color: Int) {
@@ -365,59 +405,36 @@ internal class MetroNotificationToastView(
         applyAccent(accent)
     }
 
-    private fun darkAccent() = mix(accent, Color.BLACK, 0.45f)
-
     private fun applyAccent(color: Int) {
+        val foreground = contrastColor(color)
         setBackgroundColor(color)
-        val foreground = if (Color.luminance(color) > 0.5f) Color.BLACK else Color.WHITE
         titleView.setTextColor(foreground)
         bodyView?.setTextColor(foreground)
         iconView.setColorFilter(foreground)
         sendView?.setColorFilter(foreground)
-        chevron.setColorFilter(foreground)
-        grabber.setBackgroundColor(foreground)
-        applyIconChrome()
-        handleStrip.setBackgroundColor(darkAccent())
+
+        val stripColor = ColorUtils.blendARGB(color, Color.BLACK, 0.28f)
+        chevron.setColorFilter(contrastColor(stripColor))
+        handleStrip.setBackgroundColor(stripColor)
+        for (index in 0 until actionsRow.childCount) {
+            val button = actionsRow.getChildAt(index) as TextView
+            button.setBackgroundColor(stripColor)
+            button.setTextColor(contrastColor(stripColor))
+        }
     }
 
-    private fun applyIconChrome() {
-        if (expanded) {
-            iconTile.background = null
-            iconView.layoutParams = (iconView.layoutParams as FrameLayout.LayoutParams).apply {
-                width = dp(26)
-                height = dp(26)
-            }
-        } else {
-            iconTile.background = GradientDrawable().apply {
-                setColor(mix(accent, Color.WHITE, 0.18f))
-                cornerRadius = 0f
-            }
-            iconView.layoutParams = (iconView.layoutParams as FrameLayout.LayoutParams).apply {
-                width = dp(22)
-                height = dp(22)
-            }
-        }
-        iconView.requestLayout()
-    }
+    private fun contrastColor(background: Int) =
+        if (Color.luminance(background) > 0.179f) Color.BLACK else Color.WHITE
 
     private fun updateHandleMark() {
-        grabber.visibility = if (expanded) GONE else VISIBLE
-        chevron.visibility = if (expanded) VISIBLE else GONE
-        handleStrip.setBackgroundColor(darkAccent())
+        val expandable = expanded || canExpand
+        chevron.visibility = if (expandable) VISIBLE else INVISIBLE
+        handleStrip.isClickable = expandable
         handleStrip.contentDescription = when {
-            !canExpand -> "Notification"
             expanded -> "Collapse notification"
-            else -> "Expand notification"
+            expandable -> "Expand notification"
+            else -> null
         }
-    }
-
-    private fun mix(base: Int, blend: Int, amount: Float): Int {
-        val t = amount.coerceIn(0f, 1f)
-        return Color.rgb(
-            (Color.red(base) + (Color.red(blend) - Color.red(base)) * t).toInt(),
-            (Color.green(base) + (Color.green(blend) - Color.green(base)) * t).toInt(),
-            (Color.blue(base) + (Color.blue(blend) - Color.blue(base)) * t).toInt()
-        )
     }
 
     private fun dp(value: Int) = (value * density).toInt()
