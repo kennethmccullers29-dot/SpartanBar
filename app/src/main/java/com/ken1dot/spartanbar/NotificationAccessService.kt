@@ -113,6 +113,24 @@ class NotificationAccessService : NotificationListenerService() {
         }
     }
 
+    /**
+     * Whether a posted notification should drop a banner: it must get through Do Not Disturb and be a channel
+     * the app marked as alerting (default importance or higher). Silent/low channels only show in the Action Center.
+     */
+    fun shouldAlert(sbn: StatusBarNotification): Boolean {
+        val ranking = Ranking()
+        val found = try {
+            currentRanking?.getRanking(sbn.key, ranking) == true
+        } catch (_: SecurityException) {
+            false
+        }
+        if (!found) return true
+        if (!ranking.matchesInterruptionFilter()) return false
+        val importance = ranking.importance
+        return importance == android.app.NotificationManager.IMPORTANCE_UNSPECIFIED ||
+            importance >= android.app.NotificationManager.IMPORTANCE_DEFAULT
+    }
+
     fun liveActivityNotifications(): List<StatusBarNotification> =
         try {
             activeNotifications.orEmpty().filter { it.packageName != packageName }

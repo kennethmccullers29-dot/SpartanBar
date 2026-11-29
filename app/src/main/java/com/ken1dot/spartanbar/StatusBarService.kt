@@ -65,6 +65,11 @@ class MetroAccessibilityService : AccessibilityService() {
     private val LAUNCHER_ACCENT_URI =
             Uri.parse("content://com.ken1dot.spartanlauncher.accent/color")
         private val DEFAULT_ACCENT = Color.rgb(0, 120, 215)
+        private const val TOAST_MIN_DURATION = 4500L
+        private const val TOAST_MAX_DURATION = 8000L
+        /** Pause between one banner leaving and the next queued one dropping in. */
+        private const val TOAST_QUEUE_GAP = 120L
+        private const val MAX_PENDING_TOASTS = 4
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -88,6 +93,10 @@ class MetroAccessibilityService : AccessibilityService() {
     private var accentColor = DEFAULT_ACCENT
     private var lastToastContent: String? = null
     private var lastToastAt = 0L
+    /** Key of the notification the banner is showing, so an update to it replaces it in place. */
+    private var notificationToastKey: String? = null
+    /** Banners that arrived while another was on screen; shown one after another instead of replacing it. */
+    private val pendingToasts = ArrayDeque<StatusBarNotification>()
     private var lockScreenVisible = false
     private var glanceScreenVisible = false
     private var fullscreenHidden = false
@@ -1024,10 +1033,18 @@ class MetroAccessibilityService : AccessibilityService() {
         val now = SystemClock.uptimeMillis()
         val toastContent = "${sbn.key}\u0000$title\u0000$message"
         if (lastToastContent == toastContent && now - lastToastAt < 8000L) return
+        if (!internalAlert && NotificationAccessService.instance?.shouldAlert(sbn) == false) return
+        if (notificationToast != null && notificationToastKey != sbn.key) {
+            // Let the current banner finish; a burst of messages then plays one after another.
+            pendingToasts.removeAll { it.key == sbn.key }
+            pendingToasts.addLast(sbn)
+            while (pendingToasts.size > MAX_PENDING_TOASTS) pendingToasts.removeFirst()
+            return
+        }
         lastToastContent = toastContent
         lastToastAt = now
 
-        dismissNotificationToast(false)
+        dismissNotificationToast(false, clearQueue = false)
         requestAccentRefresh()
         val onLockScreen = lockScreenVisible ||
             getSystemService(KeyguardManager::class.java).isKeyguardLocked
@@ -1075,6 +1092,7 @@ class MetroAccessibilityService : AccessibilityService() {
         }
         toast.alpha = 0f
         notificationToast = toast
+        notificationToastKey = sbn.key
         colorGeneration++
         handler.removeCallbacks(sampleColor)
         updateCallStrip()
@@ -1082,11 +1100,13 @@ class MetroAccessibilityService : AccessibilityService() {
             windowManager.addView(toast, params)
         } catch (_: WindowManager.BadTokenException) {
             notificationToast = null
+            notificationToastKey = null
             bar?.setToastBackdrop(null)
             updateCallStrip()
             scheduleColorSample()
             return
         }
+        toastDuration = toastDurationFor(title, message)
         toast.doOnPreDraw {
             if (notificationToast === toast) {
                 toast.translationY = -toast.height.toFloat()
@@ -1103,7 +1123,27 @@ class MetroAccessibilityService : AccessibilityService() {
         toastTimeout?.let { handler.removeCallbacks(it) }
         val timeout = Runnable { dismissNotificationToast(true) }
         toastTimeout = timeout
-        handler.postDelayed(timeout, 4500L)
+        handler.postDelayed(timeout, toastDuration)
+    }
+
+    private var toastDuration = TOAST_MIN_DURATION
+
+    /** Longer messages stay up longer so they can be read: 4.5s, plus ~1s per 25 characters past 60, up to 8s. */
+    private fun toastDurationFor(title: CharSequence?, message: CharSequence?): Long {
+        val length = (title?.length ?: 0) + (message?.length ?: 0)
+        return (TOAST_MIN_DURATION + (length - 60).coerceAtLeast(0) * 40L).coerceAtMost(TOAST_MAX_DURATION)
+    }
+
+    /** Shows the next queued banner once the previous one has left, skipping any that were cleared or went stale. */
+    private fun showNextQueuedToast() {
+        if (notificationToast != null) return
+        val active = NotificationAccessService.instance?.liveActivityNotifications()?.map { it.key }?.toSet()
+        while (pendingToasts.isNotEmpty()) {
+            val next = pendingToasts.removeFirst()
+            if (active != null && next.key !in active) continue
+            showNotificationToast(next)
+            if (notificationToast != null) return
+        }
     }
 
     private fun enableToastInput() {
@@ -1125,11 +1165,21 @@ class MetroAccessibilityService : AccessibilityService() {
         windowManager.updateViewLayout(toast, params)
     }
 
-    private fun dismissNotificationToast(animated: Boolean, actionCompleted: Boolean = false) {
+    /**
+     * Banners dismissed by the user or by timing out let the next queued one in; a non-animated dismissal
+     * (Action Center, switcher, lock screen opening) also drops the queue, since those already show everything.
+     */
+    private fun dismissNotificationToast(
+        animated: Boolean,
+        actionCompleted: Boolean = false,
+        clearQueue: Boolean = !animated
+    ) {
         toastTimeout?.let { handler.removeCallbacks(it) }
         toastTimeout = null
+        if (clearQueue) pendingToasts.clear()
         val toast = notificationToast ?: return
         notificationToast = null
+        notificationToastKey = null
         toast.releaseInput()
         try {
             val params = toast.layoutParams as WindowManager.LayoutParams
@@ -1152,6 +1202,7 @@ class MetroAccessibilityService : AccessibilityService() {
                 scheduleColorSample()
             }
             updateCallStrip()
+            if (pendingToasts.isNotEmpty()) handler.postDelayed(::showNextQueuedToast, TOAST_QUEUE_GAP)
         }
         toast.animate().cancel()
         if (animated && actionCompleted) {
