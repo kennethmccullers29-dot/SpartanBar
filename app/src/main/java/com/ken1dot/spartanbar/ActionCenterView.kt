@@ -4,6 +4,7 @@ import android.animation.LayoutTransition
 import android.animation.ValueAnimator
 import android.app.Notification
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.Rect
@@ -12,6 +13,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import android.net.wifi.WifiInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -54,19 +56,30 @@ internal class ActionCenterView(
     private val revealedGroups = mutableSetOf<String>()
     private val expandedNotifications = mutableSetOf<String>()
     private val dismissibleRows = mutableMapOf<String, View>()
+    /** Cleared keys hidden until the system confirms removal, so they don't flash back in on the next render. */
+    private val pendingDismissals = mutableSetOf<String>()
+    /** What the list last rendered; an identical update (e.g. a media tick) skips the full rebuild. */
+    private var renderedSignature: String? = null
+    // Package manager lookups are slow; doing them on every rebuild stalls the panel.
+    private val appIcons = mutableMapOf<String, android.graphics.drawable.Drawable?>()
+    private val appNames = mutableMapOf<String, String>()
     private val nowPlaying = MetroNowPlayingView(
         context,
         onOpen = { activity ->
             if (NotificationAccessService.openNotification(context, activity.notification))
                 closeAnimated()
-        },
-        onTrack = { title, art -> onMusicTrack?.invoke(title, art) }
+        }
     )
-    var onMusicTrack: ((String?, android.graphics.drawable.Drawable?) -> Unit)? = null
+    private val quickActionPrefs = context.getSharedPreferences("quick_actions", Context.MODE_PRIVATE)
+    private val quickActionListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "order" || key == "enabled" || key == "quick_tile_label") rebuildQuickActions()
+    }
+    private val primaryTiles = FrameLayout(context)
     private val expandedTiles = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         visibility = View.GONE
     }
+    private var expandedTilesHeight = 0
     private val reveal = ActionCenterReveal()
     private val panelHeight get() = reveal.maxHeight
     private val visibleHeight get() = reveal.visibleHeight
@@ -79,7 +92,7 @@ internal class ActionCenterView(
         isFillViewport = true
         isClickable = true
     }
-    private var expanded = false
+    private var expanded = true
     private var targetOpen = false
     private var dismissStartY = 0f
     private var animator: ValueAnimator? = null
@@ -109,7 +122,13 @@ internal class ActionCenterView(
     private lateinit var batteryLabel: TextView
     private lateinit var dateLabel: TextView
     private lateinit var clearAllButton: View
+    private lateinit var clearAllLabel: TextView
+    private lateinit var clearAllIcon: TextView
+    private lateinit var expandButton: LinearLayout
+    private lateinit var expandLabel: TextView
+    private lateinit var expandChevron: ImageView
     private var wifiTileLabel: TextView? = null
+    private var wifiTileIcon: ImageView? = null
     private var btTileLabel: TextView? = null
     private var brightnessTileLabel: TextView? = null
     private var torchOn = false
@@ -134,7 +153,7 @@ internal class ActionCenterView(
         panel.clipBounds = Rect(0, 0, resources.displayMetrics.widthPixels, 0)
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(6), 0, dp(6), dp(56))
+            setPadding(dp(3), 0, dp(3), dp(56))
         }
         panel.addView(content)
         // Carrier sits under the status-bar signal + Wi‑Fi cluster (~10–66dp);
@@ -187,10 +206,12 @@ internal class ActionCenterView(
                     tracker?.addMovement(event); tracker?.computeCurrentVelocity(1000)
                     val vy = tracker?.yVelocity ?: 0f
                     tracker?.recycle(); dragVelocity = null
-                    // A flick decides on its own; a slow drag uses the 65% threshold.
+                    val dragDistance = event.rawY - dismissStartY
+                    // The handle moves with the panel, so a short upward drag must close it
+                    // even when transformed-view velocity is near zero.
                     val open = when {
-                        vy > dp(600) -> true
-                        vy < -dp(600) -> false
+                        dragDistance < -dp(32) || vy < -dp(600) -> false
+                        dragDistance > dp(32) || vy > dp(600) -> true
                         else -> reveal.shouldStayOpen()
                     }
                     if (kotlin.math.abs(event.rawY - dismissStartY) < dp(8)) {
@@ -206,18 +227,18 @@ internal class ActionCenterView(
             true
         }
 
-        val expandLabel = text("Expand", 13f, Color.WHITE).apply {
+        expandLabel = text("Collapse", 18f, accent).apply {
             typeface = MetroFont.regular(context)
             gravity = Gravity.CENTER_VERTICAL
             includeFontPadding = false
         }
-        val expandChevron = ImageView(context).apply {
+        expandChevron = ImageView(context).apply {
             setImageResource(R.drawable.metro_chevron_up)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setColorFilter(Color.WHITE)
-            rotation = 180f
+            setColorFilter(accent)
+            rotation = 0f
         }
-        val expandButton = LinearLayout(context).apply {
+        expandButton = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
             setPadding(0, 0, dp(4), 0)
@@ -235,44 +256,7 @@ internal class ActionCenterView(
             }
         }
 
-        val connectivity = context.getSystemService(ConnectivityManager::class.java)
-        val wifiActive = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
-            ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        val powerSaver = context.getSystemService(PowerManager::class.java).isPowerSaveMode
-        content.addView(tileRow(
-            Tile("Wi-Fi", Settings.ACTION_WIFI_SETTINGS, R.drawable.metro_wifi, wifiActive),
-            Tile("Bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS,
-                R.drawable.metro_action_bluetooth),
-            Tile("Rotation lock", Settings.ACTION_DISPLAY_SETTINGS, R.drawable.metro_action_rotation),
-            Tile("All settings", Settings.ACTION_SETTINGS,
-                R.drawable.metro_action_settings)
-        ))
-        expandedTiles.addView(tileRow(
-            Tile("Cellular data", Settings.ACTION_WIRELESS_SETTINGS,
-                R.drawable.metro_signal),
-            Tile("Airplane mode", Settings.ACTION_AIRPLANE_MODE_SETTINGS,
-                R.drawable.metro_action_airplane),
-            Tile("Battery saver", Settings.ACTION_BATTERY_SAVER_SETTINGS,
-                R.drawable.metro_action_power, powerSaver),
-            Tile("Brightness", Settings.ACTION_DISPLAY_SETTINGS, R.drawable.metro_action_lightbulb)
-        ))
-        expandedTiles.addView(tileRow(
-            Tile("Location", Settings.ACTION_LOCATION_SOURCE_SETTINGS,
-                R.drawable.metro_action_location),
-            Tile("Quiet hours", "android.settings.ZEN_MODE_SETTINGS",
-                R.drawable.metro_action_quiet),
-            Tile("Connect", Settings.ACTION_BLUETOOTH_SETTINGS,
-                R.drawable.metro_action_connect),
-            Tile("Camera", android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA,
-                R.drawable.metro_action_camera)
-        ))
-        expandedTiles.addView(tileRow(
-            Tile("Flashlight", android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA,
-                R.drawable.metro_action_flashlight),
-            Tile("Vibrate", Settings.ACTION_SOUND_SETTINGS, R.drawable.mdl2_vibrate),
-            Tile("Mobile hotspot", "android.settings.TETHER_SETTINGS", R.drawable.metro_action_hotspot),
-            Tile("Project", "android.settings.CAST_SETTINGS", R.drawable.metro_action_connect)
-        ))
+        content.addView(primaryTiles, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         content.addView(expandedTiles)
 
 
@@ -286,17 +270,19 @@ internal class ActionCenterView(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), 0, 0, 0)
             visibility = View.GONE
-            addView(text("Clear all", 13f, Color.WHITE).apply {
+            clearAllLabel = text("Clear all", 18f, accent).apply {
                 typeface = MetroFont.regular(context)
                 includeFontPadding = false
                 gravity = Gravity.CENTER_VERTICAL
-            }, LinearLayout.LayoutParams(
+            }
+            addView(clearAllLabel, LinearLayout.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-            addView(text("×", 16f, Color.WHITE).apply {
+            clearAllIcon = text("×", 24f, accent).apply {
                 gravity = Gravity.CENTER
                 includeFontPadding = false
                 typeface = MetroFont.semibold(context)
-            }, LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+            }
+            addView(clearAllIcon, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
                 leftMargin = dp(6)
             })
             setOnClickListener { clearAllNotifications() }
@@ -320,6 +306,10 @@ internal class ActionCenterView(
         accent = Color.rgb(Color.red(color), Color.green(color), Color.blue(color))
         handleStrip.setBackgroundColor(accent)
         activeTiles.forEach { it.setBackgroundColor(accent) }
+        clearAllLabel.setTextColor(accent)
+        clearAllIcon.setTextColor(accent)
+        expandLabel.setTextColor(accent)
+        expandChevron.setColorFilter(accent)
         nowPlaying.setAccent(accent)
     }
 
@@ -367,7 +357,7 @@ internal class ActionCenterView(
         val previous = expandedAnimator
         expandedAnimator = null
         previous?.cancel()
-        val targetHeight = dp(180)
+        val targetHeight = expandedTilesHeight
         if (show) expandedTiles.visibility = View.VISIBLE
         val startHeight = expandedTiles.layoutParams.height.coerceAtLeast(0)
         expandedAnimator = ValueAnimator.ofInt(startHeight, if (show) targetHeight else 0).apply {
@@ -466,6 +456,38 @@ internal class ActionCenterView(
         afterClose()
     }
 
+    private fun rebuildQuickActions() {
+        val previous = expandedAnimator
+        expandedAnimator = null
+        previous?.cancel()
+        primaryTiles.removeAllViews()
+        expandedTiles.removeAllViews()
+        tileStates.clear()
+        wifiTileLabel = null
+        wifiTileIcon = null
+        btTileLabel = null
+        brightnessTileLabel = null
+
+        val rows = QuickActions.visible(context).map { action ->
+            val label = if (action.id == "third_party_tile") {
+                quickActionPrefs.getString("quick_tile_label", null)?.takeIf { it.isNotEmpty() }
+                    ?.substringBeforeLast(" (") ?: action.label
+            } else action.label
+            Tile(label, action.action, action.icon)
+        }.chunked(4)
+        rows.firstOrNull()?.let { primaryTiles.addView(tileRow(*it.toTypedArray())) }
+        val extraRows = rows.drop(1)
+        extraRows.forEach { expandedTiles.addView(tileRow(*it.toTypedArray())) }
+        expandedTilesHeight = dp(extraRows.size * 66)
+        expandButton.visibility = if (extraRows.isEmpty()) View.GONE else View.VISIBLE
+        val showExpanded = expanded && extraRows.isNotEmpty()
+        expandedTiles.visibility = if (showExpanded) View.VISIBLE else View.GONE
+        expandedTiles.layoutParams = expandedTiles.layoutParams.apply {
+            height = if (showExpanded) expandedTilesHeight else 0
+        }
+        refreshTileStates()
+    }
+
     private fun refreshTileStates() {
         activeTiles.clear()
         val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
@@ -501,6 +523,7 @@ internal class ActionCenterView(
             if (active) activeTiles.add(view)
         }
         wifiTileLabel?.text = wifiTileCaption()
+        wifiTileIcon?.setImageResource(wifiSignalIcon())
         btTileLabel?.text = btTileCaption()
         brightnessTileLabel?.text = brightnessCaption()
     }
@@ -548,13 +571,37 @@ internal class ActionCenterView(
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         val caps = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
         if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true) return "Wi-Fi"
-        @Suppress("DEPRECATION")
-        val ssid = wifi.connectionInfo?.ssid
-            ?.trim()
-            ?.removePrefix("\"")
-            ?.removeSuffix("\"")
-            ?.takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", true) }
+        @Suppress("DEPRECATION", "MissingPermission")
+        val ssid = try {
+            val modernSsid = (if (Build.VERSION.SDK_INT >= 29)
+                caps?.transportInfo as? WifiInfo else null)?.ssid
+            val rawSsid = modernSsid?.takeIf {
+                it.isNotBlank() && !it.equals("<unknown ssid>", true)
+            } ?: wifi.connectionInfo?.ssid
+            rawSsid?.removeSurrounding("\"")
+                ?.takeIf { it.isNotBlank() && !it.equals("<unknown ssid>", true) }
+        } catch (_: SecurityException) { null }
         return ssid ?: "Wi-Fi"
+    }
+
+    private fun wifiSignalIcon(): Int {
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+        if (!wifi.isWifiEnabled) return R.drawable.mdl2_wifi_0
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val caps = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true)
+            return R.drawable.mdl2_wifi_0
+        @Suppress("DEPRECATION", "MissingPermission")
+        val rssi = try {
+            ((if (Build.VERSION.SDK_INT >= 29) caps?.transportInfo as? WifiInfo else null)
+                ?: wifi.connectionInfo)?.rssi?.takeIf { it in -100..-1 }
+        } catch (_: SecurityException) { null }
+        return when (rssi?.let { WifiManager.calculateSignalLevel(it, 4) } ?: 3) {
+            0 -> R.drawable.mdl2_wifi_0
+            1 -> R.drawable.mdl2_wifi_1
+            2 -> R.drawable.mdl2_wifi_2
+            else -> R.drawable.mdl2_wifi_3
+        }
     }
 
     private fun quietHoursOn(): Boolean = try {
@@ -575,6 +622,9 @@ internal class ActionCenterView(
         }
         dismissingNotifications = true
         var remaining = rows.size
+        // One row collapses its group smoothly; many rows are removed in a single rebuild at the end
+        // instead of one relayout per row.
+        val batch = rows.size > 1
         rows.forEachIndexed { index, (key, row) ->
             row.animate().cancel()
             val travel = maxOf(row.width, width, resources.displayMetrics.widthPixels).toFloat()
@@ -585,15 +635,22 @@ internal class ActionCenterView(
                 .setStartDelay((index.coerceAtMost(6) * 28L))
                 .setDuration(170L)
                 .setInterpolator(dismissInterpolator)
+                .withLayer()
                 .withEndAction {
                     dismissibleRows.remove(key)
-                    (row.parent as? ViewGroup)?.removeView(row)
+                    if (!batch) (row.parent as? ViewGroup)?.removeView(row)
                     remaining--
                     if (remaining == 0) {
+                        pendingDismissals.addAll(keys)
                         NotificationAccessService.instance?.dismissNotifications(keys)
                         dismissingNotifications = false
-                        pruneEmptyNotificationGroups()
-                        refreshNotifications()
+                        if (batch) {
+                            removeCallbacks(refreshTask)
+                            renderNotifications()
+                        } else {
+                            pruneEmptyNotificationGroups()
+                            refreshNotifications()
+                        }
                     }
                 }.start()
         }
@@ -624,13 +681,31 @@ internal class ActionCenterView(
     private fun renderNotifications() {
         if (touching || dismissingNotifications || openingNotification) return
         refreshPending = false
+        val playEntrance = entrancePending
+        entrancePending = false
+        val listener = NotificationAccessService.instance
+        val active = listener?.visibleNotifications()
+        active?.let { list -> pendingDismissals.retainAll(list.map { it.key }.toSet()) }
+        // Media sessions update constantly but never show here, so they're dropped before the signature.
+        val notifications = active.orEmpty().filter { sbn ->
+            val notification = sbn.notification
+            sbn.key !in pendingDismissals &&
+                !notification.extras.containsKey(Notification.EXTRA_MEDIA_SESSION) &&
+                notification.category != Notification.CATEGORY_TRANSPORT
+        }
+        if (active != null) {
+            val signature = notificationSignature(notifications)
+            if (signature == renderedSignature && notificationContainer.childCount > 0) {
+                revealedGroups.addAll(notifications.map { it.packageName })
+                if (playEntrance) replayEntrance()
+                return
+            }
+            renderedSignature = signature
+        } else renderedSignature = null
         val scrollPosition = panel.scrollY
         cancelNotificationAnimations()
         notificationContainer.removeAllViews()
         dismissibleRows.clear()
-        val playEntrance = entrancePending
-        entrancePending = false
-        val listener = NotificationAccessService.instance
         if (listener == null) {
             notificationContainer.addView(text(
                 "Allow notification access to see alerts here", 14f, Color.WHITE
@@ -643,11 +718,6 @@ internal class ActionCenterView(
             updateClearAllVisibility()
             return
         }
-        val notifications = listener.visibleNotifications().filter { sbn ->
-            val notification = sbn.notification
-            !notification.extras.containsKey(Notification.EXTRA_MEDIA_SESSION) &&
-                notification.category != Notification.CATEGORY_TRANSPORT
-        }
         if (notifications.isEmpty()) {
             revealedGroups.clear()
             notificationContainer.addView(text("No notifications", 15f, Color.LTGRAY).apply {
@@ -658,21 +728,78 @@ internal class ActionCenterView(
         }
         notifications.groupBy { it.packageName }.forEach { (packageName, group) ->
             val appName = appDisplayName(packageName, group.first().notification.extras)
-            val appIcon = try {
-                context.packageManager.getApplicationIcon(packageName)
-            } catch (_: PackageManager.NameNotFoundException) {
-                null
+            val appIcon = appIcons.getOrPut(packageName) {
+                try {
+                    context.packageManager.getApplicationIcon(packageName)
+                } catch (_: PackageManager.NameNotFoundException) {
+                    null
+                }
             }
             val groupView = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Color.BLACK)
+                layoutTransition = LayoutTransition().apply {
+                    setDuration(LayoutTransition.CHANGING, 220L)
+                    setInterpolator(LayoutTransition.CHANGING, dismissInterpolator)
+                    enableTransitionType(LayoutTransition.CHANGING)
+                }
             }
-            // W10M: large light app name, no header glyph — icons live on each item.
-            groupView.addView(text(appName, 24f, Color.WHITE).apply {
+            // Keep the app label above the app's notifications, as in the existing grouped layout.
+            val groupHeader = text(appName, 24f, Color.WHITE).apply {
                 typeface = MetroFont.light(context)
                 includeFontPadding = false
                 setPadding(dp(10), dp(10), dp(10), dp(6))
-            }, LinearLayout.LayoutParams(
+            }
+            val groupKeys = group.filter {
+                NotificationDismissal.canDismiss(it.isClearable, it.notification.flags)
+            }.map { it.key }.toTypedArray()
+            if (groupKeys.isNotEmpty()) {
+                val hasUndismissibleRows = groupKeys.size < group.size
+                var startX = 0f
+                var startY = 0f
+                var swiping = false
+                groupHeader.setOnTouchListener { view, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            startX = event.rawX
+                            startY = event.rawY
+                            swiping = false
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = event.rawX - startX
+                            val dy = event.rawY - startY
+                            if (swiping || (kotlin.math.abs(dx) > dp(16) &&
+                                    kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.5f)) {
+                                swiping = true
+                                view.parent.requestDisallowInterceptTouchEvent(true)
+                                view.translationX = dx
+                                view.alpha = (1f - kotlin.math.abs(dx) / width.coerceAtLeast(1))
+                                    .coerceAtLeast(0.3f)
+                            }
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            view.parent.requestDisallowInterceptTouchEvent(false)
+                            if (swiping) {
+                                if (event.actionMasked == MotionEvent.ACTION_UP &&
+                                    kotlin.math.abs(view.translationX) > dp(64)) {
+                                    val direction = if (view.translationX < 0f) -1f else 1f
+                                    view.animate().translationX(direction * maxOf(view.width, width).toFloat())
+                                        .alpha(0f).setDuration(170L).withEndAction {
+                                            if (hasUndismissibleRows && view.parent != null)
+                                                view.animate().translationX(0f).alpha(1f)
+                                                    .setDuration(160L).start()
+                                        }.start()
+                                    dismissNotificationRows(groupKeys)
+                                } else view.animate().translationX(0f).alpha(1f)
+                                    .setDuration(160L).setInterpolator(dismissInterpolator).start()
+                                return@setOnTouchListener true
+                            }
+                        }
+                    }
+                    swiping
+                }
+            }
+            groupView.addView(groupHeader, LinearLayout.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             groupView.addView(View(context).apply {
                 setBackgroundColor(Color.rgb(40, 40, 40))
@@ -702,7 +829,7 @@ internal class ActionCenterView(
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.TOP
                     tag = sbn.key
-                    setPadding(dp(10), dp(8), dp(6), dp(10))
+                    setPadding(dp(10), dp(2), dp(6), dp(2))
                     var startX = 0f
                     var startY = 0f
                     var swiping = false
@@ -792,15 +919,6 @@ internal class ActionCenterView(
                 })
                 val textColumn = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    layoutTransition = LayoutTransition().apply {
-                        setDuration(LayoutTransition.CHANGING, 180L)
-                        setDuration(LayoutTransition.APPEARING, 160L)
-                        setDuration(LayoutTransition.DISAPPEARING, 140L)
-                        setInterpolator(LayoutTransition.CHANGING, dismissInterpolator)
-                        setInterpolator(LayoutTransition.APPEARING, dismissInterpolator)
-                        setInterpolator(LayoutTransition.DISAPPEARING, dismissInterpolator)
-                        enableTransitionType(LayoutTransition.CHANGING)
-                    }
                 }
                 val titleRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -894,6 +1012,8 @@ internal class ActionCenterView(
                             expandedNotifications.add(sbn.key)
                             true
                         }
+                        pictureView?.animate()?.cancel()
+                        actionRow.animate().cancel()
                         if (show) {
                             pictureView?.let { picture ->
                                 picture.alpha = 0f
@@ -983,6 +1103,39 @@ internal class ActionCenterView(
         }
     }
 
+    /** The parts of each notification the list shows; equal signatures render identically. */
+    private fun notificationSignature(notifications: List<android.service.notification.StatusBarNotification>) =
+        buildString {
+            append(accent)
+            notifications.forEach { sbn ->
+                val n = sbn.notification
+                val extras = n.extras
+                append('\u0000').append(sbn.key).append(sbn.postTime).append(n.`when`)
+                    .append(n.color).append(sbn.isClearable).append(n.actions?.size)
+                for (key in arrayOf(Notification.EXTRA_TITLE, Notification.EXTRA_TEXT,
+                        Notification.EXTRA_BIG_TEXT, Notification.EXTRA_SUB_TEXT))
+                    append('|').append(extras.getCharSequence(key))
+                append('|').append(extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.joinToString())
+                append('|').append(extras.getInt(Notification.EXTRA_PROGRESS))
+                    .append('/').append(extras.getInt(Notification.EXTRA_PROGRESS_MAX))
+            }
+        }
+
+    /** Opening the panel on an unchanged list replays the entrance on the existing groups. */
+    private fun replayEntrance() {
+        for (slot in 0 until notificationContainer.childCount) {
+            val group = notificationContainer.getChildAt(slot)
+            group.animate().cancel()
+            group.alpha = 0f
+            group.translationY = dp(8).toFloat()
+            group.animate().alpha(1f).translationY(0f)
+                .setStartDelay(slot * 24L)
+                .setDuration(160L)
+                .setInterpolator(dismissInterpolator)
+                .start()
+        }
+    }
+
     private fun updateClearAllVisibility() {
         clearAllButton.visibility =
             if (dismissibleRows.isEmpty()) View.GONE else View.VISIBLE
@@ -1002,7 +1155,6 @@ internal class ActionCenterView(
         val label: String,
         val action: String,
         val icon: Int? = null,
-        val active: Boolean = false,
         val symbol: String = ""
     )
 
@@ -1010,7 +1162,6 @@ internal class ActionCenterView(
         orientation = LinearLayout.HORIZONTAL
         tiles.forEach { tile ->
             val cell = FrameLayout(context).apply {
-                setBackgroundColor(if (tile.active) accent else tileColor)
                 setOnClickListener { activateTile(tile) }
                 setOnLongClickListener { onOpenSettings(tile.action); true }
                 setOnTouchListener { view, event ->
@@ -1026,24 +1177,28 @@ internal class ActionCenterView(
                 contentDescription = "${tile.label}. Hold for settings"
             }
             tileStates.add(Triple(cell, tile.action, tile.label))
-            if (tile.active) activeTiles.add(cell)
             // W10M: glyph sits above the first letter of the caption (vectors have
             // empty padding, so the view itself starts a bit left of the text).
             if (tile.icon != null) {
-                cell.addView(ImageView(context).apply {
+                val iconView = ImageView(context).apply {
                     setImageDrawable(ContextCompat.getDrawable(context, tile.icon))
                     setColorFilter(Color.WHITE)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                }, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.START).apply {
+                }
+                if (tile.action == Settings.ACTION_WIFI_SETTINGS) {
+                    wifiTileIcon = iconView
+                    iconView.setImageResource(wifiSignalIcon())
+                }
+                cell.addView(iconView, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.START).apply {
                     leftMargin = dp(1)
-                    topMargin = dp(6)
+                    topMargin = dp(4)
                 })
             } else {
-                cell.addView(text(tile.symbol, 30f, Color.WHITE).apply {
+                cell.addView(text(tile.symbol, 32f, Color.WHITE).apply {
                     gravity = Gravity.CENTER
                 }, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.START).apply {
                     leftMargin = dp(4)
-                    topMargin = dp(6)
+                    topMargin = dp(4)
                 })
             }
             val isBt = tile.label == "Bluetooth"
@@ -1051,7 +1206,8 @@ internal class ActionCenterView(
                 wifiTileCaption() else if (isBt) btTileCaption()
                 else if (tile.label == "Brightness") brightnessCaption() else tile.label
             val labelView = text(caption, 12f, Color.WHITE).apply {
-                maxLines = 2
+                maxLines = if (tile.action == Settings.ACTION_WIFI_SETTINGS) 1 else 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 gravity = Gravity.START or Gravity.BOTTOM
                 typeface = MetroFont.regular(context)
                 includeFontPadding = false
@@ -1061,9 +1217,14 @@ internal class ActionCenterView(
             if (isBt) btTileLabel = labelView
             if (tile.label == "Brightness") brightnessTileLabel = labelView
             cell.addView(labelView, FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, dp(34), Gravity.BOTTOM))
-            addView(cell, LinearLayout.LayoutParams(0, dp(88), 1f).apply {
-                setMargins(dp(1), dp(1), dp(1), dp(1))
+                LayoutParams.MATCH_PARENT, dp(24), Gravity.BOTTOM))
+            addView(cell, LinearLayout.LayoutParams(0, dp(62), 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            })
+        }
+        repeat(4 - tiles.size) {
+            addView(View(context), LinearLayout.LayoutParams(0, dp(62), 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(2))
             })
         }
     }
@@ -1135,10 +1296,13 @@ internal class ActionCenterView(
             "Location" -> {
                 val lm = context.getSystemService(android.location.LocationManager::class.java)
                 val on = androidx.core.location.LocationManagerCompat.isLocationEnabled(lm)
-                @Suppress("DEPRECATION")
-                trySecure(tile, { Settings.Secure.putInt(cr, Settings.Secure.LOCATION_MODE,
-                    if (on) Settings.Secure.LOCATION_MODE_OFF else Settings.Secure.LOCATION_MODE_HIGH_ACCURACY) },
-                    { androidx.core.location.LocationManagerCompat.isLocationEnabled(lm) }, !on)
+                if (ShizukuBridge.available()) runShizukuToggle("location", !on)
+                else {
+                    @Suppress("DEPRECATION")
+                    trySecure(tile, { Settings.Secure.putInt(cr, Settings.Secure.LOCATION_MODE,
+                        if (on) Settings.Secure.LOCATION_MODE_OFF else Settings.Secure.LOCATION_MODE_HIGH_ACCURACY) },
+                        { androidx.core.location.LocationManagerCompat.isLocationEnabled(lm) }, !on)
+                }
             }
             "Bluetooth" -> {
                 @Suppress("DEPRECATION", "MissingPermission")
@@ -1146,28 +1310,61 @@ internal class ActionCenterView(
                     val a = context.getSystemService(android.bluetooth.BluetoothManager::class.java).adapter
                     if (a.isEnabled) a.disable() else a.enable()
                 } catch (_: Throwable) { false }
-                if (!done) launchControl(android.content.Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                if (!done) {
+                    val enabled = Settings.Global.getInt(cr, "bluetooth_on", 0) != 0
+                    if (ShizukuBridge.available()) runShizukuToggle("bluetooth", !enabled)
+                    else launchControl(android.content.Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                }
             }
-            "Wi-Fi" -> launchControl(android.content.Intent(Settings.Panel.ACTION_WIFI))
-            "Cellular data" ->
-                launchControl(android.content.Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
+            "Wi-Fi" -> {
+                val enabled = context.applicationContext.getSystemService(WifiManager::class.java).isWifiEnabled
+                if (ShizukuBridge.available()) runShizukuToggle("wifi", !enabled)
+                else launchControl(android.content.Intent(Settings.Panel.ACTION_WIFI))
+            }
+            "Cellular data" -> {
+                val enabled = Settings.Global.getInt(cr, "mobile_data", 1) != 0
+                if (ShizukuBridge.available()) runShizukuToggle("cellular", !enabled)
+                else launchControl(android.content.Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
+            }
             "Airplane mode" -> {
-                // No public direct toggle (needs NETWORK_SETTINGS); open the airplane mode page.
-                val airplane = android.content.Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)
-                closeAnimated {
-                    val flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                    try { context.startActivity(airplane.addFlags(flags)) }
-                    catch (_: android.content.ActivityNotFoundException) {
-                        try { context.startActivity(android.content.Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(flags)) }
-                        catch (_: android.content.ActivityNotFoundException) { onOpenSettings(Settings.ACTION_SETTINGS) }
+                val enabled = Settings.Global.getInt(cr, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
+                if (ShizukuBridge.available()) runShizukuToggle("airplane", !enabled)
+                else {
+                    val airplane = android.content.Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS)
+                    closeAnimated {
+                        val flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                        try { context.startActivity(airplane.addFlags(flags)) }
+                        catch (_: android.content.ActivityNotFoundException) {
+                            try { context.startActivity(android.content.Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(flags)) }
+                            catch (_: android.content.ActivityNotFoundException) { onOpenSettings(Settings.ACTION_SETTINGS) }
+                        }
                     }
                 }
+            }
+            "Third-party tile" -> {
+                val component = context.getSharedPreferences("shizuku", Context.MODE_PRIVATE)
+                    .getString("quick_tile_component", null)
+                if (component == null) toast("Choose a third-party tile in Spartan Launcher settings")
+                else if (ShizukuBridge.available()) {
+                    ShizukuBridge.runShell("click_tile", component) { success ->
+                        post { if (success != "OK") toast("System access: $success") }
+                    }
+                } else toast("Start Shizuku+ or Shizuku and grant SpartanBar access")
             }
             "Mobile hotspot" -> launchControl(android.content.Intent().setComponent(
                 android.content.ComponentName("com.android.settings", "com.android.settings.TetherSettings")))
             else -> onOpenSettings(tile.action)
         }
         postDelayed({ refreshTileStates() }, 250L)
+    }
+
+    private fun runShizukuToggle(action: String, enabled: Boolean) {
+        ShizukuBridge.runShell(action, enabled.toString()) { success ->
+            post {
+                if (success != "OK") toast("System access: $success")
+                refreshTileStates()
+            }
+        }
     }
 
     private fun launchControl(intent: android.content.Intent) {
@@ -1179,6 +1376,7 @@ internal class ActionCenterView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        quickActionPrefs.registerOnSharedPreferenceChangeListener(quickActionListener)
         context.contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, settingsObserver)
         context.contentResolver.registerContentObserver(Settings.Global.CONTENT_URI, true, settingsObserver)
         context.contentResolver.registerContentObserver(Settings.Secure.CONTENT_URI, true, settingsObserver)
@@ -1190,14 +1388,17 @@ internal class ActionCenterView(
             addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             addAction(android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
+            addAction(WifiManager.RSSI_CHANGED_ACTION)
             addAction("android.net.wifi.WIFI_AP_STATE_CHANGED")
             addAction(android.location.LocationManager.MODE_CHANGED_ACTION)
             addAction(android.content.Intent.ACTION_AIRPLANE_MODE_CHANGED)
         }, ContextCompat.RECEIVER_EXPORTED)
-        refreshTileStates()
+        rebuildQuickActions()
     }
 
     override fun onDetachedFromWindow() {
+        quickActionPrefs.unregisterOnSharedPreferenceChangeListener(quickActionListener)
         context.contentResolver.unregisterContentObserver(settingsObserver)
         try { context.getSystemService(android.hardware.camera2.CameraManager::class.java)
             .unregisterTorchCallback(torchCallback) } catch (_: Exception) {}
@@ -1235,6 +1436,10 @@ internal class ActionCenterView(
         extras?.getString("android.substName")
             ?.takeIf { it.isNotBlank() }
             ?.let { return it }
+        return appNames.getOrPut(packageName) { lookUpAppName(packageName, extras) }
+    }
+
+    private fun lookUpAppName(packageName: String, extras: Bundle?): String {
         @Suppress("DEPRECATION")
         val fromExtras = if (Build.VERSION.SDK_INT >= 33)
             extras?.getParcelable("android.appInfo", ApplicationInfo::class.java)

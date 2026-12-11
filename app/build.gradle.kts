@@ -21,8 +21,8 @@ android {
         applicationId = "com.ken1dot.spartanbar"
         minSdk = 26
         targetSdk = 37
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["crashlyticsCollectionEnabled"] = "false"
@@ -60,6 +60,7 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
     }
     lint {
         // MainActivity extends ComponentActivity, so Fragment's old activity-result callback warning is a false positive.
@@ -80,6 +81,8 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

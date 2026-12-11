@@ -14,6 +14,8 @@ import android.media.AudioManager
 import android.provider.Settings
 import android.view.MotionEvent
 import android.view.View
+import android.view.Gravity
+import android.widget.FrameLayout
 import android.view.animation.PathInterpolator
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.PathParser
@@ -27,8 +29,9 @@ internal class VolumePanelView(
     /** Stream the hardware key just changed; shown alone when collapsed. */
     var focusStream: Int,
     private val onInteract: () -> Unit,
+    onOpenMusic: (MetroLiveActivity) -> Unit,
     private val onSizeChange: (Int) -> Unit
-) : View(context) {
+) : FrameLayout(context) {
     private val audio = context.getSystemService(AudioManager::class.java)
     // Layout is drawn at 1.4x the WP8.1 metrics, text at 1.15x.
     private val d = resources.displayMetrics.density * 1.4f
@@ -72,7 +75,42 @@ internal class VolumePanelView(
     private fun streams() = listOf(AudioManager.STREAM_RING, AudioManager.STREAM_MUSIC)
     private fun compactTotal() = compactInset + compactH
     private fun expandedTotal() = topInset + padTop + rowH * 2 + footH
-    fun panelHeight(): Int = (if (expanded) expandedTotal() else compactTotal()).toInt()
+    private val musicHeight = (56 * resources.displayMetrics.density).toInt()
+    private val musicRow = MetroNowPlayingView(context, onOpenMusic, compact = true).apply {
+        isClickable = true
+    }
+    private var music: MetroLiveActivity? = null
+    fun panelHeight(): Int = (if (expanded) expandedTotal() else compactTotal()).toInt() +
+        if (music != null) musicHeight else 0
+
+    init {
+        setWillNotDraw(false)
+        addView(musicRow, LayoutParams(LayoutParams.MATCH_PARENT, musicHeight, Gravity.BOTTOM))
+    }
+
+    fun setMusic(value: MetroLiveActivity?) {
+        musicRow.setAccent(accent)
+        if (music == value) return
+        val changedHeight = (music == null) != (value == null)
+        music = value
+        if (value != null) {
+            musicRow.setSession(value, accent)
+            musicRow.visibility = VISIBLE
+        } else {
+            musicRow.clearSession()
+            musicRow.visibility = GONE
+        }
+        if (changedHeight && isAttachedToWindow) onSizeChange(panelHeight())
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        positionMusicRow()
+    }
+
+    private fun positionMusicRow() {
+        musicRow.translationY = currentHeight() - musicRow.top
+    }
 
     /** 0 = compact, 1 = expanded; drives height, crossfade, staggered rows and the chevron. */
     private var progress = 0f
@@ -83,15 +121,19 @@ internal class VolumePanelView(
     fun setExpanded(value: Boolean) {
         if (expanded == value) return
         expanded = value
-        if (value) onSizeChange(expandedTotal().toInt())
+        if (value) onSizeChange(panelHeight())
         expandAnim?.cancel()
         expandAnim = android.animation.ValueAnimator.ofFloat(progress, if (value) 1f else 0f).apply {
             duration = if (value) 340L else 260L
             interpolator = decel
-            addUpdateListener { progress = it.animatedValue as Float; invalidate() }
+            addUpdateListener {
+                progress = it.animatedValue as Float
+                positionMusicRow()
+                invalidate()
+            }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(a: android.animation.Animator) {
-                    if (!expanded && progress == 0f) onSizeChange(compactTotal().toInt())
+                    if (!expanded && progress == 0f) onSizeChange(panelHeight())
                 }
             })
             start()
@@ -105,7 +147,7 @@ internal class VolumePanelView(
             ContextCompat.RECEIVER_EXPORTED)
         translationY = -panelHeight().toFloat()
         setLayerType(LAYER_TYPE_HARDWARE, null)
-        animate().translationY(0f).setDuration(280).setInterpolator(decel)
+        animate().translationY(0f).setDuration(MetroMotion.DropdownEnterDuration).setInterpolator(decel)
             .withEndAction { setLayerType(LAYER_TYPE_NONE, null) }.start()
     }
 
@@ -117,7 +159,8 @@ internal class VolumePanelView(
 
     fun slideAway(done: () -> Unit) {
         setLayerType(LAYER_TYPE_HARDWARE, null)
-        animate().translationY(-currentHeight()).setDuration(200)
+        animate().translationY(-currentHeight() - if (music != null) musicHeight else 0)
+            .setDuration(MetroMotion.DropdownExitDuration)
             .setInterpolator(MetroMotion.Accel).withEndAction(done).start()
     }
 
@@ -174,7 +217,12 @@ internal class VolumePanelView(
     override fun onDraw(c: Canvas) {
         val h = currentHeight()
         paint.style = Paint.Style.FILL; paint.color = Color.rgb(0x2b, 0x2b, 0x2b)
-        c.drawRect(0f, 0f, width.toFloat(), h, paint)
+        c.drawRect(0f, 0f, width.toFloat(), h + (if (music != null) musicHeight else 0), paint)
+        if (music != null) {
+            paint.color = 0x24ffffff
+            val inset = 12f * d
+            c.drawRect(inset, h, width - inset, h + resources.displayMetrics.density, paint)
+        }
         c.save(); c.clipRect(0f, 0f, width.toFloat(), h)
         val p = progress
         // Compact strip fades out as the panel opens.
@@ -233,9 +281,13 @@ internal class VolumePanelView(
         invalidate()
     }
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked != MotionEvent.ACTION_OUTSIDE) onInteract()
+        return super.dispatchTouchEvent(event)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        onInteract()
         if (e.actionMasked == MotionEvent.ACTION_OUTSIDE) return false
         e.offsetLocation(0f, -topInset.toFloat())
         val bodyBottom = currentHeight() - topInset
